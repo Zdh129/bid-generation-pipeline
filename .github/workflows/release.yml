@@ -1,0 +1,52 @@
+name: Validate and publish V2 release
+on:
+  push:
+    branches: [main]
+    paths: [VERSION, .github/workflows/release.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.lock.txt
+      - name: Install local document tools and Chinese fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libreoffice-writer libreoffice-calc poppler-utils fonts-noto-cjk fonts-liberation
+      - name: Install locked Python dependencies
+        run: python -m pip install -r requirements.lock.txt
+      - name: Check environment and all portable tests
+        run: |
+          mkdir -p .ci-results
+          python tools/doctor.py --pdf
+          python -m pytest -q tests --junitxml=.ci-results/tests.xml
+      - name: Run complete synthetic DOCX and PDF pipelines
+        run: |
+          python examples/full_pipeline_demo.py --output .ci-results/demo-docx
+          python examples/full_pipeline_demo.py --output .ci-results/demo-pdf --with-pdf
+      - name: Build complete source package
+        run: python tools/package_release.py --output dist
+      - name: Upload and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(cat VERSION)"
+          tag="v${version}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to replace published assets."
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "V2 ${version} · 完整可运行脚本" --notes-file RELEASE_NOTES.md --draft
+          gh release upload "$tag" "dist/bid-generation-pipeline-${version}.zip#完整源码、依赖、示例及使用说明" dist/SHA256SUMS
+          gh release edit "$tag" --draft=false --latest

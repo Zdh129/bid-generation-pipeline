@@ -96,7 +96,7 @@ def convert_with_field_update(docx_path: Path, pdf_path: Path, timeout: int = 60
         env["LO_EXPORT_OUT"] = str(pdf_path.resolve())
         cmd = [
             "soffice", "--headless", "--nologo", "--nofirststartwizard", "--norestore",
-            f"-env:UserInstallation=file://{profile}",
+            f"-env:UserInstallation={profile.resolve().as_uri()}",
             "macro:///Standard.Module1.UpdateAndExport",
         ]
         proc = subprocess.run(cmd, check=False, timeout=timeout, env=env,

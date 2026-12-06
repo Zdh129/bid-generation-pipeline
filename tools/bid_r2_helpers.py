@@ -19,15 +19,15 @@ ROOT = Path(__file__).resolve().parents[1]
 CEILING_CSV = ROOT / "work" / "ceiling_prices.csv"
 JUDGE_JSON = ROOT / "work" / "deviation_judgements.json"
 
-# 官方招标文件（文件夹 1）非个人字段
-PROJECT_NAME = "示例采购项目"
-PROJECT_CODE = "EXAM-ZB-20260001"
-PACKAGE_NO = "2"
-# 文件夹 1：投标截止/开标 2026-11-03
-BID_DATE = "2026年11月3日"  # r2 遗留常量；r3 起封面/投标函均改用 bid_r3_fixes.resolve_bid_date()
-# 文件夹 3 投标主体文件名（非 V8）：示例投标人有限公司_QMS/EMS/OHSMS 主证
-BIDDER_NAME = "示例投标人有限公司"
-PACKAGE_CEILING = 100000.0  # 官方限价清单合计
+# 项目字段只取本机确认配置，不沿用公开仓库的示例常量。
+from project_sections import project_data
+PROJECT = project_data()
+PROJECT_NAME = PROJECT["project_name"]
+PROJECT_CODE = PROJECT["project_code"]
+PACKAGE_NO = str(PROJECT["package_no"])
+BID_DATE = PROJECT.get("bid_date")
+BIDDER_NAME = PROJECT["bidder_name"]
+PACKAGE_CEILING = float(PROJECT["package_ceiling"])
 
 
 def load_ceilings() -> dict[int, dict]:
@@ -38,8 +38,6 @@ def load_ceilings() -> dict[int, dict]:
         if not row or not str(row[0]).strip().isdigit():
             continue
         seq = int(str(row[0]).strip())
-        if seq > 45:
-            continue
         unit_p = row[5].replace(",", "").strip() if len(row) > 5 else ""
         tot_p = row[6].replace(",", "").strip() if len(row) > 6 else ""
         qty = row[4].replace(",", "").strip() if len(row) > 4 else "1"
@@ -69,37 +67,51 @@ def fmt_money(v: float) -> str:
     return f"{v:,.2f}"
 
 
-def set_para_text(p, text: str, size=14, bold=False, ea="宋体"):
-    from build_bid import set_font, add_run
+def _default_set_font(run, size=14, bold=False):
+    from generate_docx import set_run_font
+    import layout_spec as spec
+    set_run_font(run, ea=spec.FONT_BODY_EA, ascii_name=spec.FONT_ASCII_FALLBACK, size_pt=size, bold=bold)
+
+
+def _default_add_run(paragraph, text, size=14, bold=False):
+    run = paragraph.add_run(text)
+    _default_set_font(run, size=size, bold=bold)
+    return run
+
+
+def set_para_text(p, text: str, size=14, bold=False, ea="宋体", *, add_run_fn=None):
+    add_run = add_run_fn or _default_add_run
     xml = p._p
     for r in list(p.runs):
         r._element.getparent().remove(r._element)
     add_run(p, text, size=size, bold=bold)
 
 
-def fill_cover(doc: Document) -> None:
+def fill_cover(doc: Document, *, project=None, bid_date=None, add_run_fn=None) -> None:
     """填写封面项目/公司等非个人敏感字段，来源为文件夹 1 与 3 的公开名称。"""
-    from build_bid import set_font, add_run
+    selected = project if project is not None else project_data()
+    def write(p, text, **kwargs):
+        set_para_text(p, text, add_run_fn=add_run_fn, **kwargs)
     for p in doc.paragraphs:
         raw = p.text or ""
         t = raw.replace("\u3000", " ").replace("\u200c", "").replace("\t", "")
         t_s = " ".join(t.split())
         if "包号" in t_s and "项目" not in t_s:
-            set_para_text(p, f"（包号：{PACKAGE_NO}）", size=14, bold=False)
+            write(p, f"（包号：{str(selected['package_no'])}）", size=14, bold=False)
         elif t_s.startswith("项目名称") or "项目名称" in t_s[:8]:
-            set_para_text(p, f"项目名称：{PROJECT_NAME}", size=14, bold=False)
+            write(p, f"项目名称：{selected['project_name']}", size=14, bold=False)
         elif t_s.startswith("项目编号") or "项目编号" in t_s[:8]:
-            set_para_text(p, f"项目编号：{PROJECT_CODE}", size=14, bold=False)
+            write(p, f"项目编号：{selected['project_code']}", size=14, bold=False)
         elif "投标人" in t_s[:6] and "日期" not in t_s:
-            set_para_text(p, f"投标人：{BIDDER_NAME}（加盖公章）", size=14, bold=False)
+            write(p, f"投标人：{selected['bidder_name']}（加盖公章）", size=14, bold=False)
         elif "投标日期" in t_s or t_s.startswith("投标 日期") or "日期" in t_s[:8] and "投标" in raw:
             from bid_r3_fixes import resolve_bid_date
-            set_para_text(p, f"投标日期：{resolve_bid_date()['cn']}", size=14, bold=False)  # r3：唯一日期源
+            write(p, f"投标日期：{bid_date or resolve_bid_date()['cn']}", size=14, bold=False)  # r3：唯一日期源
 
 
-def add_toc_field(doc: Document, page_break: bool = True) -> None:
+def add_toc_field(doc: Document, page_break: bool = True, *, set_font_fn=None, add_run_fn=None) -> None:
     """插入 Word TOC 域（1–3 级标题）。LibreOffice 转 PDF 时应更新域。目录标题本身不用 Heading，以免写入目录。"""
-    from build_bid import add_run, set_font
+    add_run, set_font = add_run_fn or _default_add_run, set_font_fn or _default_set_font
     title = doc.add_paragraph()
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
     title.paragraph_format.first_line_indent = Pt(0)
@@ -178,7 +190,6 @@ def mark_pending(run, text: str = "【待填】") -> None:
 
 
 def fill_pending_cells(table, col_indices: list[int], marker: str = "【待填】") -> None:
-    from build_bid import set_font
     for i, row in enumerate(table.rows):
         if i == 0:
             continue
@@ -244,9 +255,9 @@ def collect_docx_headings(doc) -> list[dict]:
     return out
 
 
-def write_populated_toc(doc, entries: list[dict]) -> None:
+def write_populated_toc(doc, entries: list[dict], *, set_font_fn=None) -> None:
     """把目录域的显示结果替换为带页码的条目（保留域结构供 Word 再更新）。"""
-    from build_bid import set_font
+    set_font = set_font_fn or _default_set_font
     from docx.enum.text import WD_TAB_ALIGNMENT, WD_TAB_LEADER
     # 找到含 TOC 域或占位说明的段，在其后插入条目；先删旧条目
     toc_para = None

@@ -17,6 +17,11 @@ import time
 from collections import defaultdict
 from pathlib import Path
 from repo_paths import load_paths
+from bid_model import load_model, devices_for_render, requirements_for_render, brands_for_render, judgement_index
+from bid_pipeline import cite_evidence, qualification_content, star_content, CREDIT_SITES
+from entity_sections import add_basic_sections, add_performance_section, identity_paragraphs, signature_paragraphs, entity_content_status
+from entity_sections import finish_performance_table_typography
+from project_sections import project_data, letter, warranty, commercial_items, plan_sections, quote_placeholder, offered_parameter, quote_data, QUOTE_HEADERS, select_evidence_pages, load_quote_row_splits, load_quote_group_styles, append_quote_total, apply_section_profile, clear_cover_section_breaks
 
 import numpy as np
 import pymupdf
@@ -36,19 +41,28 @@ import layout_spec as spec  # noqa: E402
 from generate_docx import convert_to_pdf, set_run_font  # noqa: E402
 
 PATHS = load_paths(ROOT)
+MODEL_PATH = Path(os.environ.get('BID_MODEL_PATH') or ROOT/'work/bid_model.json')
+EXPECTED_FINGERPRINT = os.environ.get('BID_INPUT_FINGERPRINT')
+if not EXPECTED_FINGERPRINT:
+    from run_generation import input_signature
+    EXPECTED_FINGERPRINT = input_signature()
+BID_MODEL = load_model(MODEL_PATH, expected_fingerprint=EXPECTED_FINGERPRINT)
+PROJECT = BID_MODEL['project_snapshot']
+MODEL_INDEX = judgement_index(BID_MODEL)
+DECISION_SUMMARY = BID_MODEL['decision']['summary']
+PACKAGE_CEILING = float(PROJECT['package_ceiling'])
+RECOGNITION_EXTERNAL = os.environ.get("BID_RECOGNITION_EXTERNAL", "0") == "1"
+PDF_IMAGE_PASSTHROUGH = os.environ.get("BID_PDF_IMAGE_PASSTHROUGH", "1") == "1"
+DRAFT_ONLY = os.environ.get("BID_DRAFT_ONLY", "0") == "1"
+DRAFT_MODE = os.environ.get("BID_DRAFT_MODE", "0") == "1" or DRAFT_ONLY
 OUT_DIR = Path(os.environ.get("BID_OUT_DIR") or (ROOT / "output" / "generated-r10"))  # r9：r2–r8 产物保持原样
 PIC_LOG: list = []
 from bid_r3_fixes import resolve_bid_date, fit_picture_width_cm, apply_page_numbering, date_consistency_report  # noqa: E402
 BID_DATE_SRC = resolve_bid_date()
 CACHE = ROOT / "work" / "att_cache_r10"  # r9：独立缓存，r3–r8 缓存不动
 from bid_r6_fixes import page_kind, compress_for_embed  # noqa: E402
-EMBED_DPI, EMBED_Q = int(os.environ.get("BID_EMBED_DPI", "0")), int(os.environ.get("BID_EMBED_Q", "62"))  # r7：donghao 选原分辨率（0=不降采样），JPEG q62
+EMBED_DPI, EMBED_Q = int(os.environ.get("BID_EMBED_DPI", "0")), int(os.environ.get("BID_EMBED_Q", "62"))  # r7：项目负责人 选原分辨率（0=不降采样），JPEG q62
 import bid_r2_helpers as _r2h, bid_r4_fixes as _r4f  # noqa: E402
-import bid_r7_fixes  # noqa: E402
-import bid_r8_fixes  # noqa: E402
-import bid_r10_fixes as bid_r9_fixes  # noqa: E402  r10：r9b 叠加层 + 「未提供，不计入」
-sys.modules.setdefault("build_bid", sys.modules[__name__])  # r9b：bid_r2_helpers 内部 `from build_bid import …` 指向本模块，避免再执行 r9 版 build_bid 覆盖叠加层
-bid_r9_fixes.install(_r4f, _r2h)  # r9：r8 叠加层 + 人工核对改判 + 全部定案后用语改「无偏离」，不改判定文件
 import polish_r7  # noqa: E402
 PAGE_CLASS_LOG: list = []
 from skew_r5 import deskew as r4_deskew  # noqa: E402
@@ -56,8 +70,8 @@ from bid_r5_fixes import classify_equip_file, CaptionRegistry, KIND_LABEL, audit
 CAPS = CaptionRegistry()
 EQUIP_CLASS_LOG: list = []
 DESKEW_LOG: dict = {}
-DEVICES = json.loads((ROOT / "work" / "devices.json").read_text(encoding="utf-8"))
-REQ = json.loads((ROOT / "work" / "requirements.json").read_text(encoding="utf-8"))
+DEVICES = devices_for_render(BID_MODEL)
+REQ = requirements_for_render(BID_MODEL)
 
 EA = spec.FONT_BODY_EA
 ASC = spec.FONT_ASCII_FALLBACK if True else spec.FONT_ASCII
@@ -238,68 +252,111 @@ def estimate_skew(arr, search=5.0, step=0.25):
     return round(best_a, 2), abs(best_a) >= (search - step)
 
 
-def render_pdf_pages(pdf_path: Path, out_dir: Path, max_pages=None, dpi=185) -> list[Path]:
-    """Render pages to JPEG in cache. Deskew if reliable |θ|>0.5. No text extracted to logs.
-    dpi=185 且版心宽 16cm 时，A4 页有效显示 DPI ≈ 185*21/16 ≈ 243，贴近 V8 中位。
-    """
+def native_document_pdf(path: Path) -> Path:
+    """只在本机渲染原生证明文档，保留全页；源文件仍用于证据SHA校验。"""
+    path = Path(path)
+    if path.suffix.lower() != ".docx":
+        return path
+    key = hashlib.sha256(path.read_bytes()).hexdigest()[:20]
+    target = CACHE / "native_documents" / key / (path.stem + ".pdf")
+    if not target.is_file():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        convert_to_pdf(path, target, timeout=300)
+    return target
+
+
+def render_pdf_pages(pdf_path: Path, out_dir: Path, max_pages=None, dpi=185, page_numbers=None) -> list[Path]:
+    """嵌入源页面或已校验的外部修正版；修正版不再旋转或OCR。"""
+    from page_asset_bridge import load_page_asset
     out_dir.mkdir(parents=True, exist_ok=True)
-    key = hashlib.sha256(f"{pdf_path}|dpi={dpi}".encode()).hexdigest()[:16]
+    key = hashlib.sha256(f"{pdf_path}|{pdf_path.stat().st_size}|{pdf_path.stat().st_mtime_ns}|dpi={dpi}|external={RECOGNITION_EXTERNAL}".encode()).hexdigest()[:16]
     doc = pymupdf.open(pdf_path)
     paths = []
-    n = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
-    for i in range(n):
-        dest = out_dir / f"{key}_d{dpi}_p{i+1:03d}.jpg"
-        side = dest.with_suffix(".deskew.json")
-        if dest.is_file() and dest.stat().st_size > 1000 and side.is_file():
-            DESKEW_LOG[dest.name] = json.loads(side.read_text(encoding="utf-8"))
+    try:
+        n = doc.page_count if max_pages is None else min(doc.page_count, max_pages)
+        indices = list(range(n)) if page_numbers is None else [page - 1 for page in page_numbers]
+        if any(i < 0 or i >= n for i in indices):
+            raise ValueError("附件物理页码越界")
+        for i in indices:
+            # 在任何缓存命中之前校验映射；非法修正版必须阻断，不能悄悄使用原图。
+            asset = load_page_asset(ROOT / "work", pdf_path, i + 1)
+            asset_sha = hashlib.sha256(Path(asset).read_bytes()).hexdigest() if asset is not None else None
+            asset_key = f"_asset{asset_sha[:16]}" if asset_sha else ""
+            dest = out_dir / f"{key}{asset_key}_d{dpi}_p{i+1:03d}.jpg"
+            side = dest.with_suffix(".deskew.json")
+            if dest.is_file() and dest.stat().st_size > 1000 and side.is_file():
+                DESKEW_LOG[dest.name] = json.loads(side.read_text(encoding="utf-8"))
+                paths.append(dest)
+                continue
+            if asset is not None:
+                with Image.open(asset) as source_image:
+                    img = source_image.convert("RGB")
+                rec = {"applied":False,"rotation_deg":0,"page_asset_applied":True,"asset_sha256":asset_sha,
+                       "recognition":"external_page_asset","class":{"kind":"unverified"}}
+            else:
+                page = doc[i]
+                pix = page.get_pixmap(matrix=pymupdf.Matrix(dpi / 72, dpi / 72), alpha=False)
+                img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                if RECOGNITION_EXTERNAL:
+                    rec = {"applied":False,"rotation_deg":0,"recognition":"external_pending","class":{"kind":"unverified"}}
+                else:
+                    img,rec = r4_deskew(img.convert("RGB"))
+            rec.update({"src":pdf_path.name,"src_page":i+1})
+            DESKEW_LOG[dest.name] = rec
+            img.convert("RGB").save(dest,"JPEG",quality=82,optimize=True)
+            side.write_text(json.dumps(rec,ensure_ascii=False),encoding="utf-8")
             paths.append(dest)
-            continue
-        page = doc[i]
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(dpi / 72, dpi / 72), alpha=False)
-        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        # r4 deskew：仅文档类、可靠且 |θ|>0.3° 时按正确方向旋转（r3 为 rotate(-ang)，方向反）
-        img, rec = r4_deskew(img.convert("RGB"))
-        rec.update({"src": pdf_path.name, "src_page": i + 1})
-        DESKEW_LOG[dest.name] = rec
-        side.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-        img.convert("RGB").save(dest, "JPEG", quality=82, optimize=True)
-        paths.append(dest)
-    doc.close()
-    return paths
+        return paths
+    finally:
+        doc.close()
 
 
 def render_image_file(path: Path, out_dir: Path) -> Path:
+    from page_asset_bridge import load_page_asset
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / (hashlib.sha256(str(path).encode()).hexdigest()[:16] + path.suffix.lower())
+    asset = load_page_asset(ROOT / "work", path, 1)
+    asset_sha = hashlib.sha256(Path(asset).read_bytes()).hexdigest() if asset is not None else None
+    token = f"{path}|{path.stat().st_size}|{path.stat().st_mtime_ns}|external={RECOGNITION_EXTERNAL}"
+    if asset_sha:
+        token += f"|asset={asset_sha}"
+    dest = out_dir / (hashlib.sha256(token.encode()).hexdigest()[:16] + path.suffix.lower())
     side = dest.with_suffix(".deskew.json")
     if dest.is_file() and side.is_file():
         DESKEW_LOG[dest.name] = json.loads(side.read_text(encoding="utf-8"))
         return dest
-    im = Image.open(path)
-    im = im.convert("RGB")
-    im, rec = r4_deskew(im)
-    rec.update({"src": path.name, "src_page": 1})
-    DESKEW_LOG[dest.name] = rec
-    side.write_text(json.dumps(rec, ensure_ascii=False), encoding="utf-8")
-    if dest.suffix in (".jpg", ".jpeg"):
-        im.convert("RGB").save(dest, "JPEG", quality=80)
+    with Image.open(asset if asset is not None else path) as source_image:
+        image = source_image.convert("RGB")
+    if asset is not None:
+        rec = {"applied":False,"rotation_deg":0,"page_asset_applied":True,"asset_sha256":asset_sha,
+               "recognition":"external_page_asset","class":{"kind":"unverified"}}
+    elif RECOGNITION_EXTERNAL:
+        rec = {"applied":False,"rotation_deg":0,"recognition":"external_pending","class":{"kind":"unverified"}}
     else:
-        im.save(dest)
+        image,rec = r4_deskew(image)
+    rec.update({"src":path.name,"src_page":1})
+    DESKEW_LOG[dest.name] = rec
+    if dest.suffix in (".jpg",".jpeg"):
+        image.save(dest,"JPEG",quality=80)
+    else:
+        image.save(dest)
+    side.write_text(json.dumps(rec,ensure_ascii=False),encoding="utf-8")
     return dest
 
 
-def add_picture(doc, img_path: Path, width_cm=16.0):
+def add_picture(doc, img_path: Path, width_cm=16.0, *, caption_reserve_cm=2.2):
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.first_line_indent = Pt(0)
     p.paragraph_format.space_before = Pt(4)
     p.paragraph_format.space_after = Pt(4)
+    p.paragraph_format.keep_with_next = True
+    p.paragraph_format.keep_together = True
     # 图片段落不可使用固定行距，否则会被裁切到 20pt
     p.paragraph_format.line_spacing_rule = WD_LINE_SPACING.SINGLE
     p.paragraph_format.line_spacing = 1.0
     run = p.add_run()
     # r3：按当前节版心等比缩放（宽 ≤ 版心宽-0.1cm；图+题注高 ≤ 版心高）
-    w_fit, info = fit_picture_width_cm(doc.sections[-1], Path(img_path), width_cm)
+    w_fit, info = fit_picture_width_cm(doc.sections[-1], Path(img_path), width_cm, caption_reserve_cm=caption_reserve_cm)
     info["img"] = Path(img_path).name
     # r6/r7：按显示宽度下采样到 EMBED_DPI（r7 为 0=不降采样）、JPEG 质量 EMBED_Q 后嵌入
     if EMBED_Q > 0:
@@ -324,6 +381,8 @@ def add_caption(doc, text):
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
     p.paragraph_format.first_line_indent = Pt(0)
+    p.paragraph_format.keep_with_next = False
+    p.paragraph_format.keep_together = True
     add_run(p, text, size=14, bold=False)
     if PIC_LOG and "caption" not in PIC_LOG[-1]:
         PIC_LOG[-1]["caption"] = text
@@ -353,7 +412,7 @@ def collect_attachments():
     entity = []
     equip = defaultdict(lambda: {"confirm": [], "brochure": [], "other": []})
     for p in sorted(att.rglob("*")):
-        if not p.is_file():
+        if not p.is_file() or p.suffix.lower() not in {".pdf", ".jpg", ".jpeg", ".png", ".docx"}:
             continue
         rel = p.relative_to(att).as_posix()
         if "投标主体" in rel:
@@ -361,11 +420,11 @@ def collect_attachments():
             continue
         if "设备信息" not in rel:
             continue
-        m = re.search(r"(?:示例|ex|pkg|包2)-0*(\d+)", p.as_posix())
+        m = re.search(r"包\s*" + re.escape(str(PROJECT["package_no"])) + r"[-—_]0*(\d+)", p.as_posix())
         if not m:
             continue
         seq = int(m.group(1))
-        if p.suffix.lower() in {".pdf", ".jpg", ".jpeg", ".png"}:
+        if p.suffix.lower() in {".pdf", ".jpg", ".jpeg", ".png", ".docx"}:
             # r5：去掉设备名后按关键词判定真实类别（r4 前：文件名含「参数」即归确认函，设备名含「参数」时误归）
             kind, why = classify_equip_file(p)
             if p.suffix.lower() == ".pdf":
@@ -377,101 +436,20 @@ def collect_attachments():
     return entity, equip
 
 
-LETTER = """致：示例招标人有限公司{CITE_ADDR}
-
-我方已仔细研究了本项目招标文件的全部内容，包括澄清、修改及有关附件，我方兹以本投标文件对本项目（示例包：示例仪器采购）作出实质性响应，并承诺：
-
-一、我方同意在招标文件规定的投标有效期内（自投标截止之日起不少于 90 个日历天）遵守本投标文件，该文件对我方具有约束力，并可随时被接受。
-
-二、我方的投标报价为一次性固定报价，以人民币计价并含应向国家缴纳的税费，在投标有效期及合同有效期内不予调整；报价不超过招标文件公布的最高投标限价。
-
-三、如我方中标，将按照招标文件、本投标文件及合同约定组织供货、安装、调试、培训和售后服务，保证货物及服务满足招标需求（含技术规格中的★条款）及质量标准，并在规定交货期内完成交付。
-
-四、我方已按招标文件要求准备投标保证金及相关资格、商务、技术证明材料，详见后续章节及附件。
-
-五、与本投标文件一并提交的证明材料如为复印件，其内容与原件一致，并承担相应法律责任。
-
-六、我方理解，招标文件未提供规定格式的内容由投标人自拟；本文件已编制目录及页码。
-
-七、交货期：合同签订之后，接招标人通知之日起 30 日历日内完成供货，并通过验收{CITE_DEL}。
-
-八、质保期：验收合格之日起 1 年{CITE_WAR}。
-
-（投标人名称以营业执照附件为准）
-日期：{BID_DATE}
-"""
-
-COMMITMENT_STAR = """商务要求及技术★条款响应承诺书
-
-{STAR_COMMIT}
-
-我方承诺：对招标文件及附件 3《示例采购参数》中列明的全部商务要求和全部技术★条款作出实质性响应；★条款如未按要求提供厂家参数确认函、检测报告、技术白皮书或产品说明书等证明材料的，该项视为不满足。证明材料按设备分项附于「6.1 技术参数响应及证明材料」。若参数另行要求提供其他证明的，我方已按对应要求附入投标文件。
-"""
-
-WARRANTY = """5.2 质保期承诺
-
-我方承诺：中标后所供仪器、装置及随机软件的质保期为验收合格之日起 1 年（依据招标文件示例页）。质保期内因产品质量、安装调试或随机附件原因产生的故障，我方负责免费维修或更换，并承担由此发生的合理费用。质保期满后，我方继续提供维修、备件及技术支持服务，见「6.3 售后服务方案」。
-"""
-
-BIZ_ITEMS = [
-    ("投标有效期", "自投标截止之日起不少于 90 个日历天", "响应"),
-    ("投标报价", "一次性固定人民币报价、含税，不超过最高限价", "响应"),
-    ("投标保证金", "按投标人须知前附表规定提交", "响应（缴付凭证如有则见本章附件，否则按招标要求在递交前补齐）"),
-    ("交货期", "合同签订之后，接招标人通知之日起 30 日历日内完成供货，并通过验收。", "合同签订之后，接招标人通知之日起 30 日历日内完成供货，并通过验收（依据招标文件示例页）"),
-    ("交货地点", "招标人指定地点。", "响应：招标人指定地点。"),
-    ("质保期", "验收合格之日起 1 年。", "验收合格之日起 1 年（依据招标文件示例页）"),
-    ("付款方式", "本项目无预付款，货物安装调试完毕，经招标人验收合格后，按实际验收合格数量付至货款的 95%。剩余 5%作为质保金，质保期满后无质量问题,一次性无息支付（若投标人延长质保期的，以延长的质保期为准，质保金退还时间也相应延长）。付款时需提供税率为 13%的增值税专用发票。（如遇国家税率政策调整，按相关文件执行。）", "响应：按招标文件投标人须知前附表第 26 项执行。"),
-    ("履约保证金", "中标人接到中标通知书后 30 日内（签订合同前），向招标人递交对应标包中标价的 5%履约保证金。履约保证金形式：银行转账或银行保函。", "响应：按招标文件投标人须知前附表第 27 项执行。"),
-    ("质量标准", "满足招标需求、技术规格及国家/行业强制标准", "响应"),
-    ("技术资料与合格证明", "供货时以中文附主要图样、合格证明、使用维护说明等", "响应"),
-    ("包装运输", "包装方式及费用由中标人负责，运输损坏、丢失由投标人负责", "响应"),
-    ("计量器具检定校准", "按招标人要求聘请具备资质的第三方检定校准并提供证书", "响应"),
-    ("进口设备证明", "如有进口设备，到货时提供安装维修全部技术资料，验收时提供正品验证渠道或证明", "响应"),
-    ("廉洁投标", "不宴请、不送礼、不安排旅游娱乐、不购置物品、不以其他形式行贿", "响应，承诺见 3.3"),
-]
+# 正文及履约参数来自本机项目确认配置，不复用历史项目事实。
+COMMITMENT_STAR = "{STAR_COMMIT}\n\n各项技术响应及引用证明材料见6.1节。待确认条款须在正式递交前逐条核验，不以总体声明替代参数证明。"
 
 
 def scheme_implementation():
-    return [
-        ("6.2.1 供货范围与项目组织",
-         "供货范围覆盖招标包 2 附件 3 所列全部仪器装置及随机软件、标准附件、必备耗材启动量和中文技术资料。项目实行「项目负责人—技术负责人—现场实施组—厂家协同组」四级组织：项目负责人统筹进度与接口，技术负责人审核技术参数与★条款证明材料的符合性，现场实施组负责到货开箱、安装环境确认与配合，厂家协同组负责原厂或授权服务机构的安装调试与培训。实施前向招标人提交供货清单、到货计划及人员联系方式（联系方式在正式递交文件中载明，本测试稿不写入个人电话与姓名）。"),
-        ("6.2.2 供货进度计划与控制",
-         "我方按照招标文件前附表规定的交货期倒排计划，一般划分为：合同签订及技术交底、生产/备货与出厂检验、运输与到货验收、安装调试、培训与初步验收、资料归档六个阶段。关键路径为进口件或长周期装置的备货、现场水电及环境条件确认、计量器具的第三方校准。进度以周为周期向招标人书面通报，延误风险提前预警并提供替代方案，确保合同交货期不受影响。"),
-        ("6.2.3 全过程质量与成品保护",
-         "质量活动覆盖供方评价、进货检验、出厂检验、到货开箱检验、安装过程检验和验收检验。开箱时对照装箱单与配置清单清点主机、电极、传感器、软件介质及随机文件；发现短缺或外观损伤立即记录并补救。安装期间对已开箱仪器采取防尘、防潮、防撞击保护，避免与土建交叉作业损坏设备。软件与方法文件建立版本记录，保证检测数据可追溯。"),
-        ("6.2.4 分类安装与调试",
-         "按仪器类别分类实施：天平、水分仪等计量类设备需在稳固、无风、温湿度适宜的环境安装并完成校准；发生器、冷干机等气源类设备核对气体管路、纯度与排气；培养箱、烘箱、气候箱等温度类设备进行空载与负载升温试验；力学与包装检测类设备核对夹具、防护与安全连锁；滴定、电化学、光谱类设备完成电极/光路检查与标准物质验证。调试记录随验收资料一并移交。"),
-        ("6.2.5 计量试运行与验收",
-         "对招标文件要求检定或校准的计量器具，我方聘请具备相应资质的第三方进行检定校准并提供证书。试运行按招标人指定样品或标准物质进行功能演示，确认★条款和主要指标达到投标响应值。验收时提交：配置清单、合格证明、中文说明书、软件授权、校准证书、安装调试记录和培训记录。进口设备同时提供正品验证渠道或证明。"),
-        ("6.2.6 厂家协同与实施风险处置",
-         "对需原厂或授权服务商配合的设备，我方提前落实服务档期与备件。主要风险及处置：运输破损——保险与原厂更换；现场条件不符——书面告知并协助整改后再安装；进口清关延误——安全库存或同等满足招标要求的应急安排（须事先征得招标人同意）；调试不达标——限时整改，直至满足合同与★条款。"),
-    ]
+    return plan_sections("implementation", PROJECT)
 
 
 def scheme_service():
-    return [
-        ("6.3.1 服务组织与故障受理",
-         "设立售后服务接口，受理招标人的故障申报、备件需求和技术咨询。受理后登记设备名称、现象与时间，在承诺时限内给出初步判断和处置安排。服务过程形成工单，便于追溯。"),
-        ("6.3.2 维修响应与现场服务",
-         "质保期内产品质量问题免费维修或更换。接到报修后，我方在合理且不劣于招标文件要求的时限内响应：先远程诊断，必要时安排技术人员到场。关键设备优先保障，重大故障提供备用方案以减少检测中断。"),
-        ("6.3.3 回访维护与备品备件",
-         "质保期内按约定进行回访或预防性维护，检查易耗件、气路、温控、传感器等状态。常用易损件和耗材建立备件清单，保证合理库存或可在承诺周期内到货，避免因备件短缺延长停机时间。"),
-        ("6.3.4 质保期满后服务与资料交接",
-         "质保期满后继续提供有偿维修、校准协助、软件升级咨询和操作培训复习。移交完整的设备档案，包括说明书、合格证、校准证书、维修记录和软件介质。"),
-    ]
+    return plan_sections("service", PROJECT)
 
 
 def scheme_training():
-    return [
-        ("6.4.1 培训目标与组织",
-         "培训目标是使招标人指定的使用人员能够独立完成开机、日常检测、质量控制、一般维护和安全操作，并了解数据记录与溯源要求。培训由我方技术负责人和/或厂家应用工程师组织，可按仪器类别分批进行。"),
-        ("6.4.2 培训次数与时间安排",
-         "安装调试完成后组织现场培训；验收前可根据招标人需要进行补充培训。培训时长按设备复杂程度安排，满足招标文件对培训次数与学时的要求（如招标文件有明确最低学时，按就高执行）。培训时间与招标人协商确定，避免影响生产检测。"),
-        ("6.4.3 分类操作与维护重点",
-         "培训内容分类实施：计量类——校准、最小称样与环境要求；滴定与电化学类——电极保养、试剂更换与方法设置；气源发生器——纯度监控、滤芯与排水；温箱类——程序设定与超温保护；力学检测类——夹具安装与安全防护；软件类——方法调用、数据导出与备份。同时讲解日常清洁、耗材更换和常见故障判别。"),
-        ("6.4.4 考核与培训资料交接",
-         "培训结束进行操作复核或问答考核，对未掌握的内容补训。向招标人移交中文培训讲义、操作速查、注意事项及签到/考核记录。"),
-    ]
+    return plan_sections("training", PROJECT)
 
 
 
@@ -557,6 +535,10 @@ def polish_document(doc: Document):
     """生成后补齐字体、行距、表格边框，覆盖残留封面 run。"""
     for p in doc.paragraphs:
         st = ((p.style.name if p.style else "") or "")
+        # An attachment label belongs with its first content/status line.
+        if p.text.strip().startswith("附件："):
+            p.paragraph_format.keep_with_next = True
+            p.paragraph_format.keep_together = True
         if st.lower().startswith("heading") or "标题" in st:
             p.paragraph_format.space_before = Pt(spec.H1_SPACE_BEFORE_PT)
             p.paragraph_format.space_after = Pt(spec.H1_SPACE_AFTER_PT)
@@ -583,6 +565,7 @@ def polish_document(doc: Document):
                     set_font(r, size=14 if (r.font.size is None) else (r.font.size.pt or 14), bold=bool(r.bold))
     for tbl in doc.tables:
         style_table(tbl)
+        finish_performance_table_typography(tbl)
 
 
 def build():
@@ -599,10 +582,9 @@ def build():
     if tmpl is None:
         tmpl = next(p for p in tmpl_dir.glob("*.docx") if "提示词" not in p.name)
     dest = OUT_DIR / "bid_from_template.docx"
-    shutil.copy(tmpl, dest)
     log(f"BASE_TEMPLATE size={tmpl.stat().st_size}")
 
-    doc = Document(str(dest))
+    doc = Document(str(tmpl))
     # Standardize section margins toward V8 first-section defaults (don't destroy landscape if any)
     for sec in doc.sections:
         w, h = sec.page_width, sec.page_height
@@ -619,47 +601,70 @@ def build():
     apply_document_styles(doc)
     clear_body_keep_cover(doc)
 
-    # 封面末段若已带分节符则不必再插入分页符，避免空白页
-    has_section_break = False
-    for p in doc.paragraphs:
-        pPr = p._p.find(qn("w:pPr"))
-        if pPr is not None and pPr.find(qn("w:sectPr")) is not None:
-            has_section_break = True
-            break
-    if not has_section_break:
-        pb = doc.add_paragraph()
-        pb.paragraph_format.first_line_indent = Pt(0)
-        br = pb.add_run()
-        set_font(br, size=14)
-        br.add_break(WD_BREAK.PAGE)
+    clear_cover_section_breaks(doc)
+    layout_roles = ["front"]
+    apply_section_profile(doc.sections[0], PROJECT.get("layout_profile"), "front")
+
+    def start_layout_section(role, *, landscape):
+        section = _r2h.add_oriented_section(doc, landscape=landscape)
+        apply_section_profile(section, PROJECT.get("layout_profile"), role)
+        layout_roles.append(role)
+        return section
+
+    # 封面与目录只有分页，没有额外分节。
+    page_break = doc.add_paragraph()
+    page_break.paragraph_format.first_line_indent = Pt(0)
+    page_break.add_run().add_break(WD_BREAK.PAGE)
 
     # 封面非个人字段（项目/公司/包号/日期）来自文件夹 1 与 3，不取自 V8
     from bid_r2_helpers import (
-        fill_cover, add_toc_field, add_oriented_section, load_ceilings, load_judgements,
-        cite_evidence, fill_pending_cells, fmt_money, PACKAGE_CEILING, PROJECT_NAME,
-        PROJECT_CODE, BIDDER_NAME, patch_settings_update_fields,
+        fill_cover, add_toc_field, load_ceilings,
+        fmt_money, patch_settings_update_fields,
         collect_docx_headings, write_populated_toc,
     )
-    fill_cover(doc)
+    fill_cover(doc, project=PROJECT, bid_date=BID_DATE_SRC["cn"], add_run_fn=add_run)
+    if DRAFT_MODE:
+        title = next((paragraph for paragraph in doc.paragraphs if paragraph.text.strip() == "投标文件" or paragraph.style.name == "Title"), doc.paragraphs[0])
+        notice = insert_p_after(title, "核查稿 待确认")
+        notice.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        for run in notice.runs:
+            set_font(run, size=16, bold=True)
 
     # Title page already kept from template. TOC 使用域，不用静态页码列表。
-    add_toc_field(doc, page_break=False)
-    # r3：目录单独成节（前置部分，罗马页码），正文节从 1 起编
-    add_oriented_section(doc, landscape=False)
+    add_toc_field(doc, page_break=False, set_font_fn=set_font, add_run_fn=add_run)
+    # 投标函从新纵向节开始，封面和目录共用前一节。
+    start_layout_section("letter", landscape=False)
+
+    entity_status = entity_content_status(PROJECT, BID_DATE_SRC)
+    signature_locations = []
+
+    def source_body_only(texts):
+        # 项目确认声明保留正文，签署字段统一使用同一个投标人、签署人与投标日期。
+        for text in texts:
+            if re.match(r"^\s*(?:投标人(?:名称)?\s*[:：]|法定代表人或委托代理人\s*[:：]|日\s*期\s*[:：]|\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日\s*$)", text):
+                continue
+            yield text
+
+    def append_signature(section, signer=True):
+        label=(PROJECT.get('signature_label_by_section') or {}).get(section,'投标人名称')
+        paragraphs = signature_paragraphs(PROJECT, BID_DATE_SRC,bidder_label=label)
+        for text in paragraphs if signer else (paragraphs[0], paragraphs[-1]):
+            add_body(doc, text)
+        signature_locations.append(section)
 
     add_heading(doc, "1、投标函", 1)
-    for para in (LETTER.strip().replace("{BID_DATE}", BID_DATE_SRC["cn"]).replace("{CITE_ADDR}", bid_r9_fixes.cite("addressee"))
-                 .replace("{CITE_DEL}", bid_r9_fixes.cite("delivery")).replace("{CITE_WAR}", bid_r9_fixes.cite("warranty"))).split("\n"):
+    for para in source_body_only(letter(PROJECT, BID_DATE_SRC["cn"])):
         add_body(doc, para)
+    append_signature("1")
 
-    add_oriented_section(doc, landscape=True)
+    start_layout_section("quote", landscape=True)
     add_heading(doc, "投标函附录-分项报价表", 2)
-    add_body(doc, "说明：数量、单位及「最高限价」取自官方招标文件《最高限价》清单（文件夹 1），不是对照稿 V8 的单价。本投标单价、合价及投标总价在资料包与 V8 中均无投标人报价依据，标为醒目的「未提供」，正式递交前由投标人填写；各项投标单价不得超过对应最高限价单价。计价货币为人民币，一次性固定含税价。包 2 最高限价合计 "+fmt_money(PACKAGE_CEILING)+" 元。")
+    if PROJECT.get('form_template'):add_body(doc,f"（包 {PROJECT['package_no']}）")
+    add_body(doc, "数量、单位与最高限价取自官方限价清单；投标单价、合价及总价保留报价空栏，由投标人填写。各项单价不得超过相应最高限价。包" + str(PROJECT["package_no"]) + "最高限价合计" + fmt_money(PACKAGE_CEILING) + "元。")
     ceilings = load_ceilings()
     # r8：先套用判定叠加层得到设备汇总；品牌/型号仅从厂家参数确认函本地提取，读不准的留【待填】
-    _r4f.load_judgement_index()
-    DEV_SUMMARY = bid_r9_fixes.device_summary()
-    BRAND_MODEL = json.loads((ROOT / "work" / "r9" / "brand_model_r9.json").read_text(encoding="utf-8"))
+    JUDGEMENT_INDEX = MODEL_INDEX
+    BRAND_MODEL = brands_for_render(BID_MODEL)
     BRAND_MODEL = {int(k): v for k, v in BRAND_MODEL.items()}
     (OUT_DIR / "brand_model_r10.json").write_text(json.dumps(BRAND_MODEL, ensure_ascii=False, indent=1), encoding="utf-8")
     from bid_r2_helpers import mark_pending
@@ -669,210 +674,275 @@ def build():
         for r in list(p.runs):
             r._element.getparent().remove(r._element)
         mark_pending(p.add_run(), marker)
-    quote_rows = []
-    for d in DEVICES:
-        c = ceilings.get(d["seq"], {})
-        qty = c.get("qty", 1)
-        unit = c.get("unit", "台")
-        cu = c.get("ceiling_unit")
-        ceil_s = fmt_money(cu) if cu else "见官方限价清单"
-        bm = dict(BRAND_MODEL[d["seq"]])
-        if d["seq"] in bid_r9_fixes.NOT_PROVIDED["brand"]["devices"] and bm["brand"] == "【待填】":
-            bm["brand"] = "未提供"
-        if d["seq"] in bid_r9_fixes.NOT_PROVIDED["model"]["devices"] and bm["model"] == "【待填】":
-            bm["model"] = "未提供"
-        quote_rows.append((d["seq"], d["name"].replace("（七）",""), bm["brand"], bm["model"], unit, qty, "未提供", "未提供", ceil_s,
-                           DEV_SUMMARY.get(d["seq"], "【待填】"), "【待填】"))
-    qtable = add_table_at_end(
-        doc,
-        ["序号", "货物名称", "品牌", "型号", "单位", "数量", "单价（人民币）", "合价（人民币）", "最高限价单价（元）", "偏离情况", "证明材料页码范围"],
-        quote_rows,
-    )
-    fill_pending_cells(qtable, [6, 7], marker="未提供")
-    # r8：11 栏按内容分配列宽（等宽时货物名称/型号折行过多）
+    QUOTE_GROUP_STYLES = load_quote_group_styles(DEVICES, PROJECT)
+    quote_rows, quote_groups, quote_mapping = quote_data(DEVICES, JUDGEMENT_INDEX, BRAND_MODEL, ceilings, PROJECT,
+                                                       load_quote_row_splits(PROJECT), return_mapping=True,
+                                                       group_styles=QUOTE_GROUP_STYLES, require_frozen_segments=True)
+    (OUT_DIR / "quote_row_mapping.json").write_text(json.dumps({"semantic_parameters":sum(len(device.get('params') or []) for device in DEVICES),
+        "display_rows":len(quote_rows),"rows":quote_mapping},ensure_ascii=False,indent=2),encoding="utf-8")
+    qtable = add_table_at_end(doc, QUOTE_HEADERS, quote_rows)
+    # 逐参数展开，与招标格式及V8列顺序一致；设备共用字段纵向合并。
+    for seq, first, last in quote_groups:
+        if first != last:
+            for col in (0, 1, 2, 3, 7, 8, 9, 10, 11):
+                value = qtable.rows[first].cells[col].text
+                merged = qtable.rows[first].cells[col].merge(qtable.rows[last].cells[col])
+                merged.text = value
     _sec = doc.sections[-1]
-    _avail = (_sec.page_width - _sec.left_margin - _sec.right_margin)
-    _rel = [1.0, 3.0, 2.6, 3.6, 1.0, 1.0, 1.9, 1.9, 2.0, 2.6, 2.4]
+    _avail = _sec.page_width - _sec.left_margin - _sec.right_margin
+    _rel = [0.6, 1.4, 1.7, 1.2, 4.0, 4.0, 1.1, 0.6, 0.6, 1.0, 1.0, 1.3]
     from docx.shared import Emu
     qtable.autofit = False
     for row in qtable.rows:
-        for c_i, cell in enumerate(row.cells):
-            cell.width = Emu(int(_avail * _rel[c_i] / sum(_rel)))
-    # LibreOffice 按 tblGrid/gridCol 排版：同步写入网格列宽（twips）与固定布局
-    _grid = qtable._tbl.tblGrid
-    for c_i, gc in enumerate(_grid.findall(qn("w:gridCol"))):
-        gc.set(qn("w:w"), str(int(_avail * _rel[c_i] / sum(_rel) / 635)))
-    _tblPr = qtable._tbl.tblPr
-    _lay = OxmlElement("w:tblLayout"); _lay.set(qn("w:type"), "fixed"); _tblPr.append(_lay)
-    for r_i, row in enumerate(qtable.rows[1:], 1):
-        for c in (2, 3, 10):
-            if row.cells[c].text.strip() in ("【待填】", "未提供"):
-                fill_pending_cells_one(row.cells[c], row.cells[c].text.strip())
+        for col, cell in enumerate(row.cells):
+            cell.width = Emu(int(_avail * _rel[col] / sum(_rel)))
+    for col, gridcol in enumerate(qtable._tbl.tblGrid.findall(qn("w:gridCol"))):
+        gridcol.set(qn("w:w"), str(int(_avail * _rel[col] / sum(_rel) / 635)))
+    _layout = OxmlElement("w:tblLayout")
+    _layout.set(qn("w:type"), "fixed")
+    qtable._tbl.tblPr.append(_layout)
+    style_table(qtable)
+    for row in qtable.rows[1:]:
+        for col in (2, 3, 5, 11):
+            if row.cells[col].text.strip() in ("【待填】", "未提供", "【待确认】"):
+                fill_pending_cells_one(row.cells[col], row.cells[col].text.strip())
+    append_quote_total(qtable, PROJECT)
+    style_table(qtable)
+    from form_content import form_paragraphs
+    for note in form_paragraphs(PROJECT,'quote_notes'):add_body(doc,note)
+    build._quote_groups = quote_groups
     build._qtable = qtable
-    _np_hl(add_body(doc, "投标总价（45 项合价合计）：未提供（资料包与 V8 均无报价，正式递交前由投标人填写，且不得超过包 2 最高限价 "+fmt_money(PACKAGE_CEILING)+" 元）"))
-    add_body(doc, "注：品牌、型号经多来源交叉校验，须在厂家确认函（文字层或本机 400dpi OCR）、附件文件名、彩页/产品资料、厂家承诺函、V8 分项报价表中至少两个独立来源一致才填写，来源逐项记录于 sources_r9.json；资料缺失的标「未提供」（品牌：设备20、34、40；型号：设备18、20、23、29）；设备23、33、39、41 的品牌在厂家确认函（示例厂家甲）与 V8（示例厂家乙）之间互相矛盾，不属于缺失，仍留【待填】由投标人核定。偏离情况为该设备 6.1 节各条结论的汇总（全部无偏差写「"+("无偏离" if bid_r9_fixes.VOCAB.get("changed") else "响应")+"」，否则列出负偏离/待确认/正偏离条数；设备4、6 的排污阀条款按投标人决定保留「待确认」）。证明材料页码范围为该设备 6.1 节证明材料图像所在的印刷页码，由生成后的 PDF 回填。")
-    add_oriented_section(doc, landscape=False)
+    add_body(doc, f"投标总价（{len(DEVICES)}项合价合计）：{quote_placeholder(PROJECT)}元。")
+    add_body(doc, "品牌与型号取自本次资料的可核验来源；未识别或来源冲突者保留待确认。偏离情况由6.1逐条结论汇总，证明材料页码在PDF导出后回填。")
+    start_layout_section("entity", landscape=False)
 
     add_heading(doc, "2、投标保证金", 1)
-    add_body(doc, "我方承诺按照招标文件投标人须知前附表规定的金额、形式和时限提交投标保证金，并将其作为投标的一部分。如在正式递交前已取得缴付凭证，凭证附于本章；本测试稿如未附缴付凭证，不代表免除招标文件规定的保证金义务。")
+    for note in form_paragraphs(PROJECT,'bond_notes'):add_body(doc,note)
+    add_body(doc, "我方承诺按照招标文件投标人须知前附表规定的金额、形式和时限提交投标保证金，并将其作为投标的一部分。如在正式递交前已取得缴付凭证，凭证附于本章；保证金缴付凭证按招标文件规定提交。")
 
     add_heading(doc, "3、投标人基本情况", 1)
     add_heading(doc, "3.1 投标人基本情况表", 2)
-    add_body(doc, "下表按招标常用栏目列出。涉及投标人名称、地址、法定代表人等具体信息，以所附营业执照及法定代表人证明扫描件为准，本表不重复抄录证件号码与个人姓名。")
-    add_table_at_end(
-        doc,
-        ["栏目", "内容"],
-        [
-            ("投标人名称", "见附件：营业执照"),
-            ("注册地址 / 经营场所", "见附件：营业执照"),
-            ("统一社会信用代码", "见附件：营业执照（本文件不抄录号码）"),
-            ("法定代表人", "见附件：法定代表人证明（本文件不抄录姓名与证件号）"),
-            ("企业性质 / 成立日期", "见附件：营业执照"),
-            ("经营范围与本项目相关性", "示例仪器相关业务，详见营业执照经营范围"),
-            ("联系方式", "正式递交文件中载明；本测试稿不写入个人电话"),
-        ],
-    )
+    entity_status["basic_render"] = add_basic_sections(doc, PROJECT, add_table_at_end, add_body)
+    append_signature("3.1", signer=False)
 
     add_heading(doc, "3.2 投标人资格相关资料", 2)
-    add_body(doc, "本章按招标资格要求附具证明材料。下列扫描件仅在本机生成件中嵌入，报告与日志不摘录证件号、姓名等个人信息。")
+    for note in form_paragraphs(PROJECT,'qualification_requirements')+form_paragraphs(PROJECT,'tax_requirements'):
+        add_body(doc,note)
+    add_body(doc, "本章按招标资格要求附具证明材料，内容以所附原件扫描件为准。")
     entity, equip = collect_attachments()
     att_counts = {"entity_files": 0, "entity_pages": 0, "equip_files": 0, "equip_pages": 0}
-    for p in entity:
-        role = classify_entity(p)
-        add_heading(doc, role, 3) if False else add_body(doc, f"附件：{role}", bold=True)
-        add_body(doc, "（原件扫描，内容以图像为准；本处不转写证件文字。）")
-        try:
-            if p.suffix.lower() == ".pdf":
-                pages = render_pdf_pages(p, CACHE / "entity")
-            else:
-                pages = [render_image_file(p, CACHE / "entity")]
-        except Exception as exc:
-            log(f"ENTITY_RENDER_FAIL role={role} err={type(exc).__name__}")
-            pages = []
-        att_counts["entity_files"] += 1
-        att_counts["entity_pages"] += len(pages)
-        for i, img in enumerate(pages, 1):
-            add_picture(doc, img, 16.0)
-            add_caption(doc, CAPS.next("3.2", role, "（附件页）", src=p.name, src_page=i))
+    entity_chapter_log = []
+
+    def embed_entity(files, section):
+        for path in files:
+            role = classify_entity(path)
+            title = add_body(doc, f"附件：{role}", bold=True)
+            source_note = add_body(doc, "（原件扫描，内容以图像为准。）")
+            # Keep each attachment label and note with its first original page.
+            for paragraph in (title, source_note):
+                paragraph.paragraph_format.keep_with_next = True
+                paragraph.paragraph_format.keep_together = True
+            try:
+                pages = render_pdf_pages(native_document_pdf(path), CACHE / "entity") if path.suffix.lower() in (".pdf", ".docx") else [render_image_file(path, CACHE / "entity")]
+            except Exception as exc:
+                raise RuntimeError(f"资格附件渲染失败：{path.name}") from exc
+            att_counts["entity_files"] += 1
+            att_counts["entity_pages"] += len(pages)
+            entity_chapter_log.append({"file":path.name,"role":role,"section":section,"pages":len(pages)})
+            for source_page, image in enumerate(pages, 1):
+                # The first page also needs space for the two introductory lines.
+                add_picture(doc, image, 16.0, caption_reserve_cm=4.0 if source_page == 1 else 2.2)
+                add_caption(doc, CAPS.next(section, role, "（附件页）", src=path.name, src_page=source_page))
+
+    legal_files = [path for path in entity if classify_entity(path) == "法定代表人证明"]
+    performance_files = [path for path in entity if classify_entity(path) == "类似项目业绩证明"]
+    entity_routing = PROJECT.get("entity_attachment_sections") or {}
+    if not isinstance(entity_routing, dict):
+        raise ValueError("entity_attachment_sections必须是对象")
+    certificate_section = entity_routing.get("management_system_certificates", "3.2")
+    if type(certificate_section) is not str or certificate_section not in {"3.2", "7"}:
+        raise ValueError("管理体系证书只能放在已定义的3.2或7章节")
+    certificate_roles = {"质量管理体系证书", "环境管理体系证书", "职业健康安全管理体系证书"}
+    certificate_files = [path for path in entity if classify_entity(path) in certificate_roles]
+    early_entity_files = [path for path in entity if path not in legal_files and path not in performance_files
+                          and (certificate_section == "3.2" or path not in certificate_files)]
+    embed_entity(early_entity_files, "3.2")
 
     add_body(doc, "附件：信用查询截图", bold=True)
-    for _site in bid_r9_fixes.NOT_PROVIDED["credit_screens"]["items"]:
+    for _site in CREDIT_SITES:
         _np_hl(add_body(doc, f"{_site} 查询截图：未提供"))
     add_heading(doc, "3.3 投标人资格承诺函", 2)
-    add_body(doc, "致：示例招标人有限公司" + bid_r9_fixes.cite("addressee"))
-    add_body(doc, "（以下按招标文件第八章「3.3 投标人资格承诺函（仅供参考）」原文照录；标注「【未提供：公司最终确认】」的条目尚未取得公司最终确认（其中注明「已对照…证据」者已对照资料包证据），须由投标人逐条确认属实后方可保留。）")
-    for _t, _cls in bid_r9_fixes.qualification_letter_r10():
-        add_body(doc, _t)
-    add_body(doc, "如上述承诺不实，我单位愿承担由此产生的全部责任。")
-    add_body(doc, "我方承诺：具备承担本项目的法定资格与履约能力；所附营业执照、体系证书、纳税或社会保险缴纳凭证、业绩证明真实有效；不以任何理由宴请相关方或赠送礼品、礼金及有价证券；不以洽谈、签约等为借口邀请相关方旅游或进入营业性娱乐场所；不为相关方购置通讯、交通、家电或高档办公用品；不以其他任何形式向相关方行贿。如有不实，我方承担招标文件规定的责任。")
+    qualification_rows, commitment_log = qualification_content(PROJECT)
+    for text in source_body_only([text for text,status in qualification_rows]):
+        add_body(doc, text)
+    append_signature("3.3", signer=False)
 
     add_heading(doc, "3.4 商务要求及技术★条款响应承诺书", 2)
-    _star_t, _star_log = bid_r9_fixes.star_commit_text()
-    bid_r9_fixes.COMMIT_LOG.append(_star_log)
-    (OUT_DIR / "commitment_check_r10.json").write_text(json.dumps(bid_r9_fixes.COMMIT_LOG, ensure_ascii=False, indent=1), encoding="utf-8")
-    for para in COMMITMENT_STAR.strip().replace("{STAR_COMMIT}", _star_t).split("\n"):
+    _star_t, _star_log = star_content(PROJECT)
+    commitment_log.append(_star_log)
+    (OUT_DIR / "commitment_check_r10.json").write_text(json.dumps(commitment_log, ensure_ascii=False, indent=1), encoding="utf-8")
+    for para in source_body_only((_star_t if PROJECT.get("star_commitment") else COMMITMENT_STAR.strip().replace("{STAR_COMMIT}", _star_t)).split("\n")):
         add_body(doc, para)
-    add_body(doc, f"本包技术参数共解析 {REQ['counts']['tech_params']} 条，其中★条款 {REQ['counts']['star_params']} 条，分项响应见第 6.1 节。")
+    append_signature("3.4")
+    add_body(doc, f"本包技术参数共 {REQ['counts']['tech_params']} 条，其中★条款 {REQ['counts']['star_params']} 条，分项响应见第 6.1 节。")
 
     add_heading(doc, "4、投标人代表身份证明", 1)
     add_heading(doc, "法定代表人身份证明书", 2)
-    add_body(doc, "法定代表人身份证明以附件扫描件为准。本测试生成稿只嵌入原件图像，不在正文中抄录姓名、职务与证件号码。若正式投标需同时提交授权委托书，授权委托书按招标第八章格式另行签署后替换或增补本章。")
-    # legal_rep already in entity loop if present
+    for paragraph in identity_paragraphs(PROJECT, BID_DATE_SRC):
+        add_body(doc, paragraph)
+    signature_locations.append("4")
+    embed_entity(legal_files, "4")
 
+    start_layout_section("performance", landscape=True)
     add_heading(doc, "5、商务文件", 1)
     add_heading(doc, "附表1：企业业绩", 2)
-    add_body(doc, "类似项目业绩证明见 3.2 所附业绩资料扫描件。业绩合同金额、委托方等信息以扫描件为准，本处不摘录可能涉及的单位内部编号或个人姓名。")
+    entity_status["performance_render"] = add_performance_section(doc, PROJECT, add_table_at_end, add_body)
+    start_layout_section("proof_and_business", landscape=False)
+    embed_entity(performance_files, "5.1")
 
     add_heading(doc, "5.2 质保期承诺", 2)
-    for para in WARRANTY.strip().split("\n"):
+    for para in warranty(PROJECT):
         add_body(doc, para)
+    append_signature("5.2")
 
     add_heading(doc, "5.3 商务响应表", 2)
     add_table_at_end(
         doc,
-        ["序号", "商务要求", "招标要求摘要", "投标响应"],
-        [(i + 1, a, b, c) for i, (a, b, c) in enumerate(BIZ_ITEMS)],
+        ["条款", "投标响应", "偏离"],
+        commercial_items(PROJECT),
     )
 
+    start_layout_section("technical_index", landscape=True)
     add_heading(doc, "6、技术文件", 1)
     add_heading(doc, "6.1 技术参数响应及证明材料", 2)
-    add_body(doc, "下列各表依据招标附件 3 的设备参数编制，共 "+str(REQ['counts']['tech_params'])+" 条（其中★ "+str(REQ['counts']['star_params'])+" 条）。每一条给出偏离结论（"+("无偏离/正偏离/负偏离，按招标文件「偏离情况栏填写正偏离或负偏离或无偏离」；其中 P04-5、P06-5 两条（示例手动阀）V8 写全自动、厂家函写手动，暂标「待确认」，须人工确认后改为招标用语" if bid_r9_fixes.VOCAB.get("changed") else "响应/正偏离/负偏离/待确认/无证据待确认")+"）及引用证据（文件名+页+片段）。证据栏标〔规则A/B/C〕者为按统一口径归并的结论（A：附件有相关表述；B：依据厂家参数确认函整体声明；C：优于要求），需人工复核；标〔r9人工核对改判〕者为逐条核对招标原文、厂家函、彩页与 V8 后的定案，证据写在该栏；标〔未提供：厂家参数确认函〕者（设备34、40）厂家参数确认函未提供，结论暂依彩页/参数页，不计入一致性判定。★条款必须满足；证明材料以所附图像为准。参数文本来自招标文件。本表置于横向节，以便宽表阅读。")
+    add_body(doc, "设备逐条技术参数及偏离结论见分项报价表。下表为技术证明材料索引，原件按设备顺序附后。")
     from bid_r4_fixes import build_param_rows
-    PARAM_ROWS, join_log = build_param_rows(DEVICES, cite_evidence)
+    _parameter_rows, join_log = build_param_rows(DEVICES, cite_evidence, judgement_index=MODEL_INDEX)
     (OUT_DIR / "verdict_join_log.json").write_text(json.dumps(join_log, ensure_ascii=False, indent=0), encoding="utf-8")
-    (OUT_DIR / "verdict_overlay_r10.json").write_text(json.dumps(bid_r9_fixes.summary(), ensure_ascii=False, indent=1), encoding="utf-8")
-    add_oriented_section(doc, landscape=True)
+    (OUT_DIR / "verdict_overlay_r10.json").write_text(json.dumps(DECISION_SUMMARY, ensure_ascii=False, indent=1), encoding="utf-8")
+    proof_rows = [(int(d["seq"]), d["name"], BRAND_MODEL.get(int(d["seq"]), {}).get("model", "【待确认】"), "【待填】") for d in DEVICES]
+    build._proof_index = add_table_at_end(doc, ["序号", "货物名称", "投标型号", "证明材料页码范围"], proof_rows)
+    start_layout_section("technical_attachments", landscape=False)
 
-    # 横向节只放宽表（参照 V8：报价表与参数表横向；证明图像回到纵向）
-    for d in DEVICES:
-        seq = d["seq"]
-        name = d["name"].replace("（七）", "")
-        # 不用 Heading 3，避免 45 台设备名挤进自动目录（目录只收 1–3 级正式章节）
-        add_body(doc, f"6.1.{seq} {name}", bold=True)
-        params = d.get("params") or []
-        if params:
-            # r4：按（设备序号, 行序）稳定唯一键对位，生成前已断言参数文本一致
-            rows = PARAM_ROWS[seq]
-            add_table_at_end(doc, ["序号", "招标参数要求", "偏离结论", "引用证据"], rows)
-        else:
-            add_body(doc, "该设备在招标扫描/转写文本中未能完整拆出逐条参数。证明材料见所附确认函及彩页。")
-
-    add_oriented_section(doc, landscape=False)
-    add_body(doc, "技术证明材料（参数确认函、彩页等）按设备顺序附后，以图像为准。")
+    page_counts = {}
+    for files in equip.values():
+        for paths in files.values():
+            for path in paths:
+                if path.suffix.lower() in (".pdf", ".docx"):
+                    source_pdf = pymupdf.open(native_document_pdf(path))
+                    try:
+                        page_counts[path] = source_pdf.page_count
+                    finally:
+                        source_pdf.close()
+                else:
+                    page_counts[path] = 1
+    selection_spec = PROJECT.get("evidence_selection")
+    if isinstance(selection_spec, dict):
+        selection_config = selection_spec
+    else:
+        selection_path = Path(selection_spec) if selection_spec else ROOT / "work" / "evidence_selection.json"
+        if not selection_path.is_absolute():
+            selection_path = ROOT / selection_path
+        selection_config = json.loads(selection_path.read_text(encoding="utf-8")) if selection_path.is_file() else {}
+    selected_pages, selection_report = select_evidence_pages(equip, page_counts, list(JUDGEMENT_INDEX.values()), selection_config, PATHS["package_root"])
+    (OUT_DIR / "evidence_selection.json").write_text(json.dumps(selection_report, ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"EVIDENCE_SELECTION status={selection_report['status']} pending_devices={len(selection_report['pending_devices'])}")
+    from source_illustrations import (load_source_illustrations, require_full_source_attached,
+                                      cache_source_illustration, source_illustration_caption)
+    illustrations = load_source_illustrations(PROJECT, workspace_root=ROOT.parent,
+        package_root=PATHS["package_root"],
+        inventory=json.loads((ROOT / "work/recognition_status.json").read_text())["documents"],
+        selected_pages=selected_pages)
+    illustration_receipts = []
+    add_body(doc, "技术证明材料（参数确认函、设备彩页等）按设备顺序附后，以原件图像为准。")
     for d in DEVICES:
         seq = d["seq"]
         name = d["name"].replace("（七）", "")
         files = equip.get(seq, {})
         added = 0
-        add_body(doc, f"附件 6.1.{seq} {name}", bold=True)
+        complete_source_pages = set()
+        attachment_heading = add_body(doc, f"附件 6.1.{seq} {name}", bold=True)
+        attachment_heading.paragraph_format.keep_with_next = True
+        attachment_heading.paragraph_format.keep_together = True
         for kind, cap in KIND_LABEL.items():
             for f in files.get(kind, []):
+                physical_pages = selected_pages.get(f, [])
+                if not physical_pages:
+                    continue
                 try:
-                    if f.suffix.lower() == ".pdf":
-                        mx = None if kind == "confirm" else 4
-                        pages = render_pdf_pages(f, CACHE / f"eq{seq:02d}", max_pages=mx)
+                    if f.suffix.lower() in (".pdf", ".docx"):
+                        pages = render_pdf_pages(native_document_pdf(f), CACHE / f"eq{seq:02d}", page_numbers=physical_pages)
                     else:
                         pages = [render_image_file(f, CACHE / f"eq{seq:02d}")]
                 except Exception as exc:
                     log(f"EQUIP_RENDER_FAIL seq={seq} kind={kind} err={type(exc).__name__}")
-                    pages = []
+                    raise RuntimeError(f"设备{seq}附件渲染失败：{f.name}") from exc
                 att_counts["equip_files"] += 1
                 att_counts["equip_pages"] += len(pages)
-                for j, img in enumerate(pages, 1):
+                for j, img in zip(physical_pages, pages):
                     add_picture(doc, img, 16.0)
                     # r6：单页内容级归类（只在页内容与文件类别冲突时检查，规则见 bid_r6_fixes）
                     ck = (DESKEW_LOG.get(Path(img).name) or {}).get("class", {}).get("kind", "document")
-                    pk, pinfo = page_kind(kind, j, ck, Path(img))
+                    if RECOGNITION_EXTERNAL or (DESKEW_LOG.get(Path(img).name) or {}).get("page_asset_applied"):
+                        pk, pinfo = kind, {"recognition": "external_pending", "reclassified": False}
+                    else:
+                        pk, pinfo = page_kind(kind, j, ck, Path(img))
                     PAGE_CLASS_LOG.append({"seq": seq, "file": f.name, "page": j, "file_kind": kind, "page_kind": pk, **pinfo})
                     add_caption(doc, CAPS.next(f"6.1.{seq}", KIND_LABEL[pk], src=f.name, src_page=j))
+                    complete_source_pages.add((f.resolve().relative_to(PATHS["package_root"]).as_posix(), j))
                     added += 1
-        if seq in bid_r9_fixes.NOT_PROVIDED["confirm_letter"]["devices"]:
+        for illustration in illustrations.get(seq, []):
+            require_full_source_attached(illustration, complete_source_pages)
+            image, source_record = cache_source_illustration(illustration, CACHE)
+            DESKEW_LOG[image.name] = source_record
+            add_picture(doc, image, 12.0)
+            PIC_LOG[-1].update(asset_kind="source_illustration", source_file=illustration["source_file"],
+                source_page=illustration["source_page"], source_region=illustration["source_region"],
+                illustration_role=illustration["role"])
+            caption = CAPS.next(f"6.1.{seq}", source_illustration_caption(illustration),
+                src=Path(illustration["source_file"]).name, src_page=illustration["source_page"])
+            add_caption(doc, caption)
+            illustration_receipts.append({**source_record, "device_seq": seq, "caption": caption,
+                "illustration_role": illustration["role"],
+                "image_path": illustration["image_path"], "image_sha256": illustration["image_sha256"],
+                "raw_cache": str(image), "complete_source_page_actually_attached": True})
+        if not files.get("confirm"):
             _np_hl(add_body(doc, f"厂家参数确认函（设备 {seq}）：未提供"))
         if added == 0:
-            add_body(doc, "本测试资料包中未检索到该设备的确认函或彩页文件，技术响应以本表声明为准，正式递交时应补齐证明。")
+            add_body(doc, "本资料包中未检索到该设备的确认函或彩页文件，相关参数保留待核验，正式递交前应补齐证明。")
+    (OUT_DIR / "source_illustrations.json").write_text(json.dumps({"kind":"source_illustration",
+        "count":len(illustration_receipts), "illustrations":illustration_receipts}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     add_heading(doc, "6.2 实施方案", 2)
     for title, body in scheme_implementation():
         add_heading(doc, title, 3)
-        add_body(doc, body)
+        for paragraph in body:
+            add_body(doc, paragraph)
 
     add_heading(doc, "6.3 售后服务方案", 2)
     for title, body in scheme_service():
         add_heading(doc, title, 3)
-        add_body(doc, body)
+        for paragraph in body:
+            add_body(doc, paragraph)
 
     add_heading(doc, "6.4 培训方案", 2)
     for title, body in scheme_training():
         add_heading(doc, title, 3)
-        add_body(doc, body)
+        for paragraph in body:
+            add_body(doc, paragraph)
 
     add_heading(doc, "7、投标人需提交的其它材料", 1)
-    add_body(doc, "（1）招标文件要求的其他材料：如招标人后续澄清要求补充的文件，我方将按期提交。")
-    add_body(doc, "（2）投标人认为有必要的其他材料：本测试生成稿已将资料包中的资格证明与分项技术证明作为附件嵌入；资料包未提供的保证金缴付凭证等，正式投标时按招标文件补齐。")
+    other_notes=form_paragraphs(PROJECT,'other_notes')
+    for note in other_notes or ["（1）招标文件要求的其他材料：如招标人后续澄清要求补充的文件，我方将按期提交。",
+                               "（2）投标人认为有必要的其他材料：资格证明与分项技术证明见相应章节附件。"]:
+        add_body(doc,note)
+    if certificate_section == "7":
+        embed_entity(certificate_files, "7")
 
     # r3：统一页码规则（替代 r2「缺 PAGE 才补」的逻辑，r2 中节1 起页脚只有裸数字）
     t_layout = time.time()
-    pgn_plan = apply_page_numbering(doc, set_font, front_sections=(1,), body_start_section=2)
+    pgn_plan = apply_page_numbering(doc, set_font, front_sections=(0,), body_start_section=1, layout_profile=PROJECT.get("layout_profile"))
+    log(f"LAYOUT_SECTIONS roles={layout_roles}")
     log(f"PGN_PLAN {json.dumps(pgn_plan, ensure_ascii=False)}")
 
     # r7 润色：先出问题清单，再做格式级安全修改（逐处记录），改后再出一次清单
@@ -893,13 +963,25 @@ def build():
     log(f"CAPTION_AUDIT {json.dumps({k: v for k, v in cap_rep.items()}, ensure_ascii=False)}")
     # r4：生成后逐行断言（不对应即抛错中止）
     from bid_r4_fixes import audit_docx_param_tables
-    from bid_r2_helpers import cite_evidence as _cite
     t_a = time.time()
-    vj = audit_docx_param_tables(dest, DEVICES, _cite)
+    vj = audit_docx_param_tables(dest, DEVICES, cite_evidence, group_styles=QUOTE_GROUP_STYLES, judgement_index=MODEL_INDEX, row_splits=load_quote_row_splits(PROJECT))
     (OUT_DIR / "verdict_join_audit.json").write_text(json.dumps(vj, ensure_ascii=False, indent=1), encoding="utf-8")
     log(f"VERDICT_AUDIT rows={vj['rows_checked']} mismatch={vj['row_mismatch']} agree_v8={vj['docx_agree_v8']} rate={vj['rate']} dist={vj['docx_verdict_dist']} s={time.time()-t_a:.1f}")
     deskew_rows = [{**{k: x.get(k) for k in ("caption", "img")}, **DESKEW_LOG.get(x.get("img"), {})} for x in PIC_LOG]
     (OUT_DIR / "deskew_log.json").write_text(json.dumps(deskew_rows, ensure_ascii=False, indent=0), encoding="utf-8")
+
+    if DRAFT_ONLY:
+        meta = {"status": "draft", "docx": str(dest), "pdf": None, "devices": len(DEVICES),
+                "tech_params": REQ["counts"]["tech_params"], "attachment_counts": att_counts,
+                "evidence_selection": {k:selection_report[k] for k in ("status","pending_devices","conflicts")},
+                "entity_attachment_chapters":entity_chapter_log,
+                "entity_content_status":entity_status,"signature_locations":signature_locations,"layout_roles":layout_roles,
+                "recognition_external": RECOGNITION_EXTERNAL, "business_content_confirmed": PROJECT.get("business_content_confirmed", False),
+                "business_evidence_verification_status": PROJECT.get("business_evidence_verification_status", "pending_external_recognition"), "verdict_overlay": DECISION_SUMMARY,
+                "api_cost_yuan": 0, "elapsed_total_s": round(time.time() - t0, 2)}
+        (OUT_DIR / "build_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        log("DRAFT_SAVED：已生成待复核草稿，未执行PDF导出及页码验证")
+        return meta
 
     from pdf_safe import open_pdf, footer_labels
     from check_layout import heading_pages_in_pdf
@@ -938,16 +1020,19 @@ def build():
         return out
 
     def write_page_ranges(rng):
-        for row in build._qtable.rows[1:]:
-            seq = int(row.cells[0].text.strip())
-            cell = row.cells[10]
-            p = cell.paragraphs[0]
-            for r in list(p.runs):
-                r._element.getparent().remove(r._element)
-            if seq in rng:
-                add_run(p, rng[seq], size=14, bold=False)
-            else:
-                mark_pending(p.add_run(), "【待填】")
+        for table, groups in ((build._qtable, build._quote_groups), (build._proof_index, [(int(d["seq"]), row, row) for row,d in enumerate(DEVICES,1)])):
+            headers = [cell.text.strip() for cell in table.rows[0].cells]
+            if "证明材料页码范围" not in headers or "序号" not in headers:
+                raise RuntimeError("设备表缺少序号或证明材料页码范围列")
+            page_column = headers.index("证明材料页码范围")
+            for seq, first, last in groups:
+                cell = table.rows[first].cells[page_column]
+                cell.text = ""
+                paragraph = cell.paragraphs[0]
+                if seq in rng:
+                    add_run(paragraph, rng[seq], size=14, bold=False)
+                else:
+                    mark_pending(paragraph.add_run(), "【待填】")
 
     hs = collect_docx_headings(doc)
     passes = []
@@ -968,23 +1053,32 @@ def build():
             break
         entries = [{**h, "page": printed.get(h["text"])} for h in hs]
         build._toc_entries = entries
-        write_populated_toc(doc, entries)
+        write_populated_toc(doc, entries, set_font_fn=set_font)
         build._page_ranges = rng
         write_page_ranges(rng)
         doc.save(str(dest))
         patch_settings_update_fields(dest)
+    if not (written and match == len(hs) and rng_ok):
+        raise RuntimeError("PDF目录或证明材料页码回填在5遍内未收敛；保留到隔离运行目录供排查")
     stage["pdf_convert_passes"] = passes
     stage["pdf_total_s"] = round(sum(p["convert_s"] for p in passes), 2)
     # r6：JPEG 原字节直通（避免 LibreOffice 二次编码）+ 无损对象流打包
-    if EMBED_Q > 0:
+    if EMBED_Q > 0 and PDF_IMAGE_PASSTHROUGH:
         from bid_r6_fixes import passthrough_jpegs
         t_pt = time.time()
         stage["jpeg_passthrough"] = {**passthrough_jpegs(pdf_path, CACHE / "embed", log), "s": round(time.time() - t_pt, 2)}
+
+    if not PDF_IMAGE_PASSTHROUGH:
+        stage["jpeg_passthrough"] = {"enabled": False, "reason": "BID_PDF_IMAGE_PASSTHROUGH=0，使用LibreOffice导出图像"}
+        log("JPEG_PASSTHROUGH_DISABLED：未进行PDF原JPEG字节回写")
 
     # 目录核对：解析 PDF 目录页（含续页）条目 vs 正文标题印刷页码
     from verify_toc import verify
     toc_verify = verify(pdf_path, out=OUT_DIR / "toc_verify.json")
     log(f"TOC_VERIFY {json.dumps({k: v for k, v in toc_verify.items() if k != 'rows'}, ensure_ascii=False)}")
+
+    if toc_verify.get("n_toc") != len(hs) or toc_verify.get("n_match") != len(hs):
+        raise RuntimeError("最终PDF目录验证失败")
 
     # d. 日期单点校验（DOCX 全文 + PDF 文字层）
     pdf = open_pdf(pdf_path)
@@ -995,10 +1089,16 @@ def build():
     date_rep = date_consistency_report(Document(str(dest)), texts, BID_DATE_SRC)
     (OUT_DIR / "date_check.json").write_text(json.dumps(date_rep, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"DATE_CHECK pass={date_rep['pass']} fields_docx={date_rep['docx_date_fields']} values={date_rep['docx_field_values']} pdf_pages={date_rep['pdf_field_pages']}")
+    if not date_rep["pass"]:
+        raise RuntimeError("最终DOCX/PDF投标日期校验失败")
     (OUT_DIR / "picture_fit.json").write_text(json.dumps(PIC_LOG, ensure_ascii=False, indent=1), encoding="utf-8")
 
     meta = {
         "round": "r10",
+        "status": "draft" if DRAFT_MODE else "complete",
+        "recognition_external": RECOGNITION_EXTERNAL,
+        "business_content_confirmed": PROJECT.get("business_content_confirmed", False),
+        "business_evidence_verification_status": PROJECT.get("business_evidence_verification_status", "pending_external_recognition"),
         "docx": str(dest),
         "pdf": str(pdf_path),
         "docx_bytes": dest.stat().st_size,
@@ -1008,6 +1108,9 @@ def build():
         "stage_s": stage,
         "elapsed_total_s": round(time.time() - t0, 2),
         "attachment_counts": att_counts,
+        "evidence_selection": {k:selection_report[k] for k in ("status","pending_devices","conflicts")},
+        "entity_attachment_chapters":entity_chapter_log,
+        "entity_content_status":entity_status,"signature_locations":signature_locations,"layout_roles":layout_roles,
         "devices": len(DEVICES),
         "tech_params": REQ["counts"]["tech_params"],
         "star_params": REQ["counts"]["star_params"],
@@ -1021,9 +1124,9 @@ def build():
         "date_check_pass": date_rep["pass"],
         "embed": {"dpi": EMBED_DPI, "jpeg_q": EMBED_Q},
         "page_class_changed": [x for x in PAGE_CLASS_LOG if x["page_kind"] != x["file_kind"]],
-        "verdict_overlay": {k: v for k, v in bid_r9_fixes.summary().items() if k in ("vocab_changed_to_无偏离", "pending_after", "dist_before", "dist_r7", "dist_r8", "dist_after", "by_rule", "v8_agree_before", "v8_agree_r7", "v8_agree_r8", "v8_agree_after", "r10_consistency")},
+        "verdict_overlay": {k: v for k, v in DECISION_SUMMARY.items() if k in ("vocab_changed_to_无偏离", "pending_after", "dist_before", "dist_r7", "dist_r8", "dist_after", "by_rule", "v8_agree_before", "v8_agree_r7", "v8_agree_r8", "v8_agree_after", "r10_consistency")},
         "quote_page_ranges": getattr(build, "_page_ranges", None),
-        "note": "r10（r9b 基础上：缺失资料标「未提供」并从一致性判定剔除）：正文本机撰写，未调用外部 LLM/OCR API；附件仅本地渲染嵌入。",
+        "note": "项目配置驱动的待审核标书；所有条款保留，不按固定编号排除。外部识别模式不做OCR、旋转或内容重分类。未调用外部LLM/OCR API。",
         "verdict_audit": {k: v for k, v in vj.items() if k not in ("disagreements", "bad_rows")},
         "captions": cap_rep,
         "deskew": {"applied": sum(1 for r in deskew_rows if r.get("applied")), "n": len(deskew_rows)},

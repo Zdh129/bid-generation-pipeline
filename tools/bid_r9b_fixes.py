@@ -1,214 +1,236 @@
-"""r9：在 r8 叠加层上执行 donghao t17u「这几条你想办法解决」。仍不改 deviation_judgements.json。
-- 人工核对行改判（证据写进证据栏，单列清单）；
-- 待确认行全部定案后，按招标要求把结论用语「响应」改为「无偏离」（仅叠加层副本，V8 对照同步归一）；
-- 资格承诺函逐条核对证据并改标注；
-- 投标函抬头、交货期、质保期按招标文件填值并标出处。"""
+"""可追溯的项目人工复核层：条款与实际证据严格匹配后才应用，不修改判定底稿。"""
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
-import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import bid_r7_fixes as R7
 import bid_r8_fixes as R8
+from repo_paths import load_paths, load_project
 
 ROOT = Path(__file__).resolve().parents[1]
-TENDER_PDF = "example-tender.pdf"
-ATT3 = "annex3-example-params.pdf/.txt"
+TENDER_PDF = ""
+ATT3 = ""
+R9_CHANGES = {}
+R9B_REVERT = set()
+EV, COMMIT = {}, {}
+LOG: list[dict] = []
+REVIEW_LOG: list[dict] = []
+POLICY_LOG: list[dict] = []
+POLICY_STATE: dict = {}
+COMMIT_LOG: list[dict] = []
+VOCAB = {"changed": True, "pending": []}
 
-# ---------------- 招标文件取值（出处：招标文件 PDF 物理页 = 页脚印刷页码；行号为 work/r7/tender_main_raw.txt）
-FILLED = {
-    "addressee": {"value": "示例招标人有限公司", "page": 8, "where": "第二章投标人须知前附表第 1 项「招标人 名称：示例招标人有限公司」",
-                  "lines": "218-222", "also": "招标公告第 1 页「招 标 人 ： 示例招标人有限公司」"},
-    "delivery": {"value": "合同签订之后，接招标人通知之日起 30 日历日内完成供货，并通过验收", "page": 33,
-                 "where": "第三章招标需求第一节商务要求第 1 条", "lines": "1070-1071", "also": "招标公告第 3 页第 3 条（行 88-89）"},
-    "warranty": {"value": "验收合格之日起 1 年", "page": 33, "where": "第三章招标需求第一节商务要求第 3 条", "lines": "1073",
-                 "also": "招标公告第 3 页第 5 条（行 91）；评分办法示例页「质保期可按招标文件规则加分」"},
-}
+
+def _fields() -> dict:
+    project = load_project(ROOT)
+    sources = project.get("project_sources") or {}
+    return {key: {"value": project[key], **sources.get(key, {})} for key in ("addressee", "delivery", "warranty")}
+
+
+FILLED = _fields()
 
 
 def cite(key):
-    f = FILLED[key]
-    return f"（依据招标文件第 {f['page']} 页）"
+    source = _fields()[key]
+    # 没有实际出处时不制造页码。
+    return f"（依据《{Path(source['file']).name}》第{source['page']}页）" if source.get("file") and source.get("page") else ""
 
 
-# ---------------- 人工核对行改判（证据均为本机资料包原文）
-R9B_REVERT = {"P04-5", "P06-5"}  # r9b：donghao 决定排污阀两行改回待确认
-R9B_NOTE = "V8 写全自动，厂家函写手动，待人工确认"
-R9_CHANGES = {
-    "P18-1": ("正偏离", "招标「最大量程：≥100 单位」（附件3 设备18 第1条）；厂家函《示例-18#示例设备18-技术参数确认函》第1页「最大量程：120 单位」，120＞100，"
-              "V8 同判正偏离（V8 写「最大量程：120 单位」）"),
-    "P36-5": ("正偏离", "招标「★示例强度:0-1,000 六级可调」；厂家函《示例-36#示例设备36-参数确认函》第1页「★示例强度:0-1500（100级调控）」，"
-              "彩页《示例-36#示例设备36-彩页资料》第2页「额定示例强度: 1500（100级调控）」，量程覆盖且调节级数更细；★条款允许正偏离，V8 同判正偏离"),
-    "P28-3": ("负偏离", "招标「示例A型压缩机」；厂家函《示例-28#示例设备28-参数确认函》第1页「3.示例B型压缩机」，压缩机型式与要求不同；"
-              "彩页只写「示例压缩机」未写活塞式；V8 同判负偏离（非★条款）"),
-    "P04-5": ("响应", "招标「设计有示例手动阀」；厂家函《4#示例设备04-MODEL-A-技术参数确认函》第1页逐字为「5 设计有示例手动阀」，满足要求；"
-              "V8 写「全自动示例阀」并判正偏离，但资料包内厂家函无此说法（彩页第3页「自动执行，无须人工干预」不否定有手动排污阀），按厂家盖章函判定"),
-    "P06-5": ("响应", "招标「主机设计有示例手动阀」；厂家函《示例-6#示例设备06-MODEL-B-技术参数确认函》第1页逐字为「5 主机设计有示例手动阀」，满足要求；"
-              "V8 写「全自动示例阀」并判正偏离，资料包内厂家函无此说法，按厂家盖章函判定"),
-    "P44-9": ("负偏离", "招标原文「最大示例压力：＞100 单位」（示例参数表第 N 行）；同一份厂家函《示例-44#示例设备44-技术参数确认函》第1页另写「示例压力：0 - 20（并联）、0 - 25（串联）可调」，"
-              "实际真空度最高 95 kPa＜400 kPa，按招标原文字面不满足；V8 同判负偏离。注：真空度物理上限约 101 kPa，＞400 kPa 不可能达到，招标单位疑有误（若为 mbar/hPa 即 40 kPa、"
-              "或 mmHg 即 53.3 kPa，则 95 kPa 满足），建议向招标人澄清"),
-    "P40-11": ("响应", "招标配置清单「主机1 台」；设备40 资料《示例-40#示例设备40-MODEL-C-参数》第1页与彩页第1页均为 MODEL-C 主机本体参数，"
-               "同页附属品「隔板 2 件、隔板架 4 件」与配置清单第 2、3 项一致（P40-12、P40-13 已判响应）；所投即主机 1 台，V8 同判无偏离"),
-}
-LOG: list[dict] = []
-VOCAB = {"changed": False}
+def _normal(text):
+    return " ".join(str(text or "").split())
+
+
+def _load_reviews() -> list[dict]:
+    project = load_project(ROOT)
+    spec = project.get("reviewed_decisions", "work/reviewed_decisions.json")
+    if isinstance(spec, list):
+        rows = spec
+    else:
+        path = Path(spec)
+        path = path if path.is_absolute() else ROOT / path
+        if not path.is_file():
+            return []
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rows = data.get("decisions") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or any(not isinstance(x, dict) for x in rows):
+        raise ValueError("reviewed_decisions 必须是decisions对象列表")
+    return rows
+
+
+def _evidence_signature(e):
+    return (str(e.get("file") or ""), str(e.get("page") or ""), _normal(e.get("snippet")))
+
+
+def _source_path(file: str) -> Path | None:
+    path = Path(file)
+    if path.is_file():
+        return path
+    if (ROOT / path).is_file():
+        return ROOT / path
+    att = Path(load_paths(ROOT).get("attachments_dir", ROOT / "data"))
+    # 仅文件名时要求附件树中存在且唯一，避免同名文件混接。
+    matches = list(att.rglob(path.name)) if not path.is_absolute() and att.is_dir() else []
+    return matches[0] if len(matches) == 1 and matches[0].is_file() else None
+
+
+def _source_exists(file: str) -> bool:
+    return _source_path(file) is not None
+
+
+def review_matches(j: dict, review: dict) -> tuple[bool, str]:
+    if int(review.get("device_seq", -1)) != int(j["device_seq"]):
+        return False, "设备序号不一致"
+    if _normal(review.get("req_text")) != _normal(j.get("req_text")):
+        return False, "招标条款原文不一致"
+    if review.get("id") is not None and review["id"] != j.get("id"):
+        return False, "条款标识不一致"
+    if review.get("status") != "approved" or not all(_normal(review.get(k)) for k in ("reviewed_by", "reviewed_at", "reason")):
+        return False, "缺少明确批准状态或复核人、时间、理由"
+    if review.get("verdict") not in ("响应", "无偏离", "正偏离", "负偏离", "待确认"):
+        return False, "复核结论不合法"
+    evidence = review.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return False, "复核记录没有可核验的证据来源"
+    current = {_evidence_signature(e): e for e in j.get("evidence") or []}
+    for e in evidence:
+        if not isinstance(e, dict):
+            return False, "证据格式不合法"
+        file, page, snippet = _evidence_signature(e)
+        if not file or not page.isdigit() or int(page) < 1 or not snippet:
+            return False, "证据必须包含文件、正页码和原文片段"
+        if (file, page, snippet) not in current:
+            return False, "证据文件、页码或原文片段与本次识别输入不一致"
+        source = current[(file, page, snippet)]
+        if e.get("source_path") and str(e["source_path"]) != str(source.get("source_path") or file):
+            return False, "证据原文件路径与本次输入不一致"
+        path = _source_path(str(source.get("source_path") or file))
+        if path is None:
+            return False, "证据原文件不存在或文件名不唯一"
+        expected_sha = source.get("source_sha256")
+        reviewed_sha = e.get("source_sha256")
+        if expected_sha and reviewed_sha != expected_sha:
+            return False, "复核记录未匹配本次识别证据的source_sha256"
+        if expected_sha or reviewed_sha:
+            with path.open("rb") as stream:
+                actual_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            if actual_sha != str(expected_sha or reviewed_sha).lower():
+                return False, "证据原文件内容SHA256已变化"
+    return True, "条款及全部证据来源精确匹配"
 
 
 def apply_overlay(judgements: list[dict]) -> list[dict]:
     js = R8.apply_overlay(judgements)
-    r8log = {x["id"]: x for x in R8.LOG}
-    LOG.clear()
-    for j in js:
-        x = dict(r8log[j["id"]]); x["r8_after"] = x["after"]
-        if j["id"] in R9_CHANGES:
-            v, why = R9_CHANGES[j["id"]]
-            j["verdict"], j["r7_rule"], j["r7_note"] = v, "R9改判", why
-            x.update(after=v, rule="R9改判", note=why)
-        if j["id"] in R9B_REVERT:
-            j["verdict"], j["r7_rule"], j["r7_note"] = "待确认", "R9b改回待确认", R9B_NOTE
-            x.update(after="待确认", rule="R9b改回待确认", note=R9B_NOTE)
-        LOG.append(x)
-    pending = [j["id"] for j in js if j["verdict"] in ("待确认", "无证据待确认")]
-    VOCAB["pending"] = pending
-    VOCAB["changed"] = True  # r9b：保持 r9 的「无偏离」用语，仅 P04-5/P06-5 两行为待确认
-    if VOCAB["changed"]:  # 全部定案：结论用语按招标「正偏离/负偏离/无偏离」
-        for j, x in zip(js, LOG):
-            if j["verdict"] == "响应":
-                j["verdict"] = "无偏离"; x["after"] = "无偏离"
-            if j.get("v8_deviation") == "响应":
-                j["v8_deviation"] = "无偏离"
-            x["v8"] = "无偏离" if x["v8"] == "响应" else x["v8"]
-            for k in ("before", "r7_after", "r8_after"):
-                x[k + "_vocab"] = "无偏离" if x[k] == "响应" else x[k]
+    reviews = _load_reviews()
+    policy = load_project(ROOT).get("deviation_policy") or {}
+    LOG.clear(); REVIEW_LOG.clear(); POLICY_LOG.clear(); POLICY_STATE.clear()
+    POLICY_STATE.update(copy.deepcopy(policy))
+    used = set()
+    for j, base_log in zip(js, R8.LOG):
+        rec = {**base_log, "r8_after": base_log["after"]}
+        # 同设备同原文或同id才视为该行的复核申请，不按设备行号自动套历史结论。
+        candidates = [(i, r) for i, r in enumerate(reviews)
+                      if int(r.get("device_seq", -1)) == int(j["device_seq"])
+                      and (r.get("id") == j.get("id") or _normal(r.get("req_text")) == _normal(j.get("req_text")))]
+        if candidates:
+            valid = []
+            for i, review in candidates:
+                used.add(i)
+                matched, why = review_matches(j, review)
+                REVIEW_LOG.append({"id": j["id"], "decision_index": i, "matched": matched, "reason": why})
+                if matched:
+                    valid.append(review)
+            if len(candidates) == 1 and len(valid) == 1:
+                review = valid[0]
+                j["verdict"] = review["verdict"]
+                j["r7_rule"], j["r7_note"] = "项目人工复核", review["reason"]
+                j["reviewed_decision"] = copy.deepcopy(review)
+            else:
+                j["verdict"] = "待确认"
+                j["r7_rule"], j["r7_note"] = "复核匹配失败", "人工复核来源未匹配或记录有歧义，需重新确认"
+            rec.update(after=j["verdict"], rule=j["r7_rule"], note=j["r7_note"])
+        if j.get("verdict") == "响应":
+            j["verdict"] = "无偏离"
+        # 本项目经用户确认的表达口径只合并自动正偏，不改变证据值、真实
+        # 不足、来源冲突或严格匹配的逐条复核结论；不依赖任何对照表行号。
+        if policy.get("positive_as_no_deviation") is True and j.get("verdict") == "正偏离":
+            if j.get("reviewed_decision") or j.get("source_conflict") or j.get("needs_project_confirmation"):
+                POLICY_LOG.append({"id": j["id"], "applied": False,
+                                   "reason": "逐条复核优先或证据仍有冲突待确认"})
+            else:
+                effect = {"id": j["id"], "applied": True, "before": "正偏离", "after": "无偏离",
+                          "rule": "项目偏离表达政策", "source": policy.get("source", ""),
+                          "note": "用户项目表达政策：满足或优于要求均表示为无偏离，原技术数值与证据保留"}
+                j["verdict"] = "无偏离"
+                j["deviation_policy_applied"] = copy.deepcopy(effect)
+                POLICY_LOG.append(effect)
+                rec.update(rule=effect["rule"], note=effect["note"], policy_source=effect["source"])
+        rec["after"] = j["verdict"]
+        for key in ("before", "r7_after", "r8_after"):
+            rec[key + "_vocab"] = "无偏离" if rec.get(key) == "响应" else rec.get(key)
+        if rec.get("v8") == "响应":
+            rec["v8"] = "无偏离"
+        LOG.append(rec)
+    REVIEW_LOG.extend({"decision_index": i, "matched": False, "reason": "未找到对应的设备及原文条款"} for i in range(len(reviews)) if i not in used)
+    VOCAB.update(changed=True, pending=[j["id"] for j in js if j.get("verdict") in ("待确认", "无证据待确认")])
     return js
 
 
 def cite_with_note(base_cite):
-    r8c = R8.cite_with_note(base_cite)
-
-    def _c(j):
-        if (j or {}).get("r7_rule") == "R9b改回待确认":
-            return R9B_NOTE
-        if (j or {}).get("r7_rule") == "R9改判":
-            return f"〔r9人工核对改判〕{j['r7_note']}；" + base_cite(j)
-        return r8c(j)
-    return _c
+    def cite_one(j):
+        text = base_cite(j)
+        if (j or {}).get("r7_rule") in ("项目人工复核", "复核匹配失败"):
+            return f"〔{j['r7_rule']}〕{j['r7_note']}；{text}"
+        return text
+    return cite_one
 
 
 def install(bid_r4_fixes_mod, bid_r2_helpers_mod):
-    if getattr(bid_r4_fixes_mod.load_judgement_index, "_r9b", False):
+    if getattr(bid_r4_fixes_mod.load_judgement_index, "_project_review", False):
         return
-    base = bid_r2_helpers_mod.cite_evidence
-
     def load_with_overlay():
         data = json.loads(bid_r4_fixes_mod.JUDGE_JSON.read_text(encoding="utf-8"))
-        js = apply_overlay(data["judgements"])
         by_dev = defaultdict(list)
-        for j in js:
+        for j in apply_overlay(data["judgements"]):
             by_dev[int(j["device_seq"])].append(j)
-        return {(seq, k): j for seq, lst in by_dev.items() for k, j in enumerate(lst, 1)}
-    load_with_overlay._r9b = True
+        return {(seq, k): j for seq, rows in by_dev.items() for k, j in enumerate(rows, 1)}
+    load_with_overlay._project_review = True
     bid_r4_fixes_mod.load_judgement_index = load_with_overlay
-    bid_r2_helpers_mod.cite_evidence = cite_with_note(base)
+    bid_r2_helpers_mod.cite_evidence = cite_with_note(bid_r2_helpers_mod.cite_evidence)
 
 
 def device_summary() -> dict[int, str]:
-    ok = "无偏离" if VOCAB["changed"] else "响应"
-    by = defaultdict(Counter)
-    for x in LOG:
-        a = x["after"]
-        by[x["device_seq"]]["待确认" if a in ("待确认", "无证据待确认") else a] += 1
-    out = {}
-    for seq, c in by.items():
-        parts = [f"{k}{c[k]}项" for k in ("负偏离", "待确认", "正偏离") if c.get(k)]
-        out[seq] = ok if not parts else "；".join(parts)
-    return out
+    counts = defaultdict(Counter)
+    for row in LOG:
+        label = "待确认" if row["after"] in ("待确认", "无证据待确认") else row["after"]
+        counts[row["device_seq"]][label] += 1
+    return {seq: "；".join(f"{k}{c[k]}项" for k in ("负偏离", "待确认", "正偏离") if c[k]) or "无偏离" for seq, c in counts.items()}
 
 
 def summary() -> dict:
-    L = LOG
-    key = lambda x, k: x.get(k + "_vocab", x[k])
-    agree = lambda k: sum(1 for x in L if (x["after"] if k == "after" else key(x, k)) == x["v8"])
-    return {"n": len(L), "vocab_changed_to_无偏离": VOCAB["changed"], "pending_after": VOCAB.get("pending"),
-            "dist_before": dict(Counter(x["before"] for x in L)), "dist_r7": dict(Counter(x["r7_after"] for x in L)),
-            "dist_r8": dict(Counter(x["r8_after"] for x in L)), "dist_after": dict(Counter(x["after"] for x in L)),
-            "by_rule": dict(Counter(x["rule"] for x in L if x["rule"])),
+    reference = [row for row in LOG if row.get("v8") is not None]
+    agree = lambda key: sum(row.get(key + "_vocab", row.get(key)) == row["v8"] for row in reference) if reference else None
+    return {"n": len(LOG), "vocab_changed_to_无偏离": True, "pending_after": VOCAB["pending"],
+            "dist_before": dict(Counter(r["before"] for r in LOG)), "dist_r7": dict(Counter(r["r7_after"] for r in LOG)),
+            "dist_r8": dict(Counter(r["r8_after"] for r in LOG)), "dist_after": dict(Counter(r["after"] for r in LOG)),
+            "by_rule": dict(Counter(r["rule"] for r in LOG if r["rule"])), "v8_reference_n": len(reference),
             "v8_agree_before": agree("before"), "v8_agree_r7": agree("r7_after"), "v8_agree_r8": agree("r8_after"), "v8_agree_after": agree("after"),
-            "r9_changes": [{**{k: x[k] for k in ("id", "device_seq", "star", "req_text", "r8_after", "after", "v8", "note")}} for x in L if x["rule"] in ("R9改判", "R9b改回待确认")],
-            "changed": [x for x in L if x["rule"]], "still_disagree": [x for x in L if x["after"] != x["v8"]],
-            "strict_check": R8.STRICT_LOG}
+            "changed": [r for r in LOG if r["rule"]], "strict_check": [], "reviewed_decisions": REVIEW_LOG,
+            "deviation_policy": POLICY_STATE, "deviation_policy_log": POLICY_LOG,
+            "still_disagree": [r for r in reference if r["after"] != r["v8"]]}
 
 
-# ---------------- 资格承诺函逐条核对（证据只在本机读取；报告中不出现证件号码、个人姓名）
-EV = {
-    "LIC": "营业执照（资料包 2.投标主体/example-business-license.pdf 第1页，本机 400dpi OCR：有限责任公司，成立日期 2000年01月01日，注册资本 1000万元，执照核发 2024年01月01日）",
-    "TAX": "2026年纳税和社保缴纳凭证（example-tax-social-security.pdf 第1-5页：所属期示例年4-7月，转账日期示例区间，税种含增值税、城建税及社会保险）",
-    "ISO": "ISO 9001/14001/45001 认证证书（QMS/EMS/OHSMS 主证，各第1页：有效期至 2099年12月31日）",
-    "PERF": "业绩合同及发票（example-performance-contracts.pdf，共若干页；示例合同金额均达到招标要求）",
-    "SOLE": "本投标文件与 V8 均以示例投标人有限公司单一主体投标，资料包内无联合体协议",
-    "STAR": "6.1 节 111 条★参数：负偏离 0 条（r9 定案后），均附厂家参数确认函/偏离表逐条对应；其中 5 条（P08-7、P19-13、P20-8、P22-4、P22-5）依规则A/B归并，需人工复核",
-    "BrandP": "BrandP（示例厂家丙）5 台设备（序号3、5、9、10、17）的厂家承诺函（落款为示例厂家丙（示例地）有限公司，OCR 读数）承诺「到货时提供安装使用、维修所需的全部技术资料，验收时提供正品验证渠道或证明」",
-}
-COMMIT = {  # key: (分类, [证据键], 说明)
-    "2": ("无证据但不矛盾", [], "关联单位是否同时投标需查股权关系，资料包无相关材料"),
-    "3": ("有证据支持", ["LIC", "TAX"], "执照在有效期内，示例期间持续纳税缴社保，说明未停业；是否被暂扣/吊销仍需在公示系统复核"),
-    "4": ("无证据但不矛盾", ["TAX"], "持续纳税缴社保与「未清算/破产」不矛盾，但资料包无清算/破产查询结果"),
-    "5": ("无证据但不矛盾", [], "需「国家企业信用信息公示系统」查询截图，资料包与 V8 均无"),
-    "6": ("无证据但不矛盾", [], "需「信用中国」/中国执行信息公开网查询截图，资料包与 V8 均无"),
-    "7": ("无证据但不矛盾", [], "需无行贿犯罪记录查询或声明，资料包与 V8 均无"),
-    "8": ("无证据但不矛盾", [], "招标人「暂停合作名单」本地无法核对"),
-    "9": ("无证据但不矛盾", [], "中标后行为承诺"),
-    "10": ("有证据支持", ["SOLE"], "单一主体投标"),
-    "11": ("无证据但不矛盾", [], "中标后行为承诺"),
-    "12": ("无证据但不矛盾", [], "接受核查的承诺"),
-    "13": ("有证据支持", ["PERF", "ISO", "LIC"], "5 个百万以上业绩、三体系认证有效、注册资本 1000 万元"),
-    "14": ("无证据但不矛盾", [], "中标后行为承诺"),
-    "15": ("无证据但不矛盾", [], "资料包无保密制度文件（三体系证书不含信息安全）"),
-    "16": ("无证据但不矛盾", [], "所投均为厂家品牌产品并附厂家确认函，但无知识产权声明"),
-    "17": ("有证据支持", ["STAR"], "★条款无负偏离"),
-    "18(1)": ("无证据但不矛盾", [], "廉洁行为承诺"), "18(2)": ("无证据但不矛盾", [], "廉洁行为承诺"),
-    "18(3)": ("无证据但不矛盾", [], "廉洁行为承诺"), "18(4)": ("无证据但不矛盾", [], "廉洁行为承诺"),
-    "19": ("无证据但不矛盾", [], "总述，见各分项"),
-    "19(1)": ("无证据但不矛盾", [], "供货质量承诺，需中标后兑现"),
-    "19(2)": ("无证据但不矛盾", [], "供货资料承诺，需中标后兑现；r8 曾把设备42 文件判为外文，r9 用 400dpi OCR 核实为中文（文字层字体编码错乱所致），不构成矛盾"),
-    "19(3)": ("无证据但不矛盾", [], "三包承诺；V8 第 5.2 节亦写包修、包换、包退（属同类承诺，不是证据）"),
-    "19(4)": ("无证据但不矛盾", [], "包装责任承诺"),
-    "19(5)": ("无证据但不矛盾", [], "中标后检定校准承诺"),
-    "19(6)": ("有证据支持", ["BrandP"], "仅 BrandP 5 台有厂家承诺函；其他进口设备（如 示例厂家丁、BrandH、BrandI、BrandA、BrandK、BrandL、示例厂家戊）无同类函"),
-    "3.4": ("有证据支持", ["STAR"], "同第 17 条"),
-}
-COMMIT_LOG: list[dict] = []
-
-
-def qualification_letter_r9() -> list[tuple[str, str | None]]:
-    """返回 [(段落文本, 分类)]；有证据支持的改标注「（已对照…证据，待公司最终确认）」。"""
+def qualification_letter_r9():
     COMMIT_LOG.clear()
-    out, main = [], None
-    for t, added in R8.qualification_letter():
-        m = re.match(r"(\d+)\.", t)
-        sub = re.match(r"（(\d)）", t)
-        if m:
-            main = m.group(1); key = main
-        elif sub and main:
-            key = f"{main}({sub.group(1)})"
-        else:
-            key = None
-        if not added or key not in COMMIT:
-            out.append((t, None)); continue
-        cls, evk, why = COMMIT[key]
-        if cls == "有证据支持":
-            names = "、".join({"LIC": "营业执照", "TAX": "2026年纳税社保凭证", "ISO": "三体系认证证书", "PERF": "业绩合同",
-                              "SOLE": "投标主体资料", "STAR": "6.1 厂家参数确认函", "BrandP": "BrandP 厂家承诺函"}[k] for k in evk)
-            t = t.replace(R8.ADDED_MARK, f"（已对照{names}证据，待公司最终确认）")
-        COMMIT_LOG.append({"item": key, "class": cls, "evidence": [EV[k] for k in evk], "note": why, "text": t[:60]})
-        out.append((t, cls))
-    return out
+    rows = R8.qualification_letter()
+    for i, (text, pending) in enumerate(rows, 1):
+        COMMIT_LOG.append({"item": str(i), "class": "待公司确认" if pending else "项目已确认", "text": text})
+    return [(text, "待公司确认" if pending else "项目已确认") for text, pending in rows]
 
 
-def star_commit_text() -> tuple[str, dict]:
-    cls, evk, why = COMMIT["3.4"]
-    t = R8.STAR_COMMIT + "（已对照6.1 厂家参数确认函证据，待公司最终确认）"
-    return t, {"item": "3.4（完全满足★条款）", "class": cls, "evidence": [EV[k] for k in evk], "note": why, "text": t[:60]}
+def star_commit_text():
+    text = load_project(ROOT).get("star_commitment") or R8.STAR_COMMIT
+    return text, {"item": "3.4", "class": "项目确认文本" if load_project(ROOT).get("star_commitment") else "逐条响应为准", "text": text}

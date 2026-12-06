@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+from copy import deepcopy
 from pathlib import Path
 
 import pymupdf
@@ -76,6 +77,55 @@ COMPLETE_UNITS = (
     "LX", "lx", "V", "A", "Pa", "KPa", "kPa", "MPa",
 )
 CONT_PREFIX = ("、", "，", ",", "；", ";", "）", ")", "的", "和", "及", "或", "与", "等", "醇", "子水")
+
+# A decimal-looking list prefix can actually be "item 1." followed by "7
+# inches". A genuine child such as "12.7 搅拌器" does not start with a unit.
+UNIT_START_RE = re.compile(
+    r"^(?:英寸|寸|inches|inch|m[²³]|cm[²³]|mm[²³]|µm|μm|um|nm|mm|cm|m|"
+    r"µL|μL|uL|mL|L|mg|kg|g|ms|µs|μs|s|h|kHz|MHz|GHz|Hz|"
+    r"mV|V|mA|A|kW|W|kPa|MPa|Pa|bar|psi|mΩ|Ω|欧姆|%RH|％RH|%|％|℃|°C|°F|℉)"
+    r"(?![A-Za-z])", re.IGNORECASE,
+)
+
+
+def _split_fused_group_heading(line: str) -> list[str]:
+    """Recover a group label fused to a completed value in the PDF text layer.
+
+    Do not strip phrases such as "须提供配置清单" inside a real requirement.
+    Only a known suffix following a complete value/sentence can be a boundary.
+    """
+    labels = sorted({x.rstrip("：:") for x in SKIP_LABELS}, key=len, reverse=True)
+    for label in labels:
+        match = re.fullmatch(r"(.+?)\s*" + re.escape(label) + r"[：:]?", line)
+        if not match:
+            continue
+        body = match.group(1).rstrip()
+        volume_complete = bool(re.search(r"\d+(?:\.\d+)?\s*(?:m|cm|mm)[²³23]$", body))
+        if _value_complete(body) or volume_complete:
+            return [body, line[len(match.group(1)):].strip()]
+    return [line]
+
+
+def _group_kind(label: str) -> str:
+    if re.search(r"配置|配制", label):
+        return "configuration"
+    if _is_skip_label(label):
+        return "technical"
+    return "parameter_parent"
+
+
+def _annotate_group_occurrences(items: list[dict]) -> list[dict]:
+    """Mark a group's first surviving semantic child, after dropping titles."""
+    seen = set()
+    for item in items:
+        item["group_path"] = deepcopy(item.get("group_path", []))
+        for group in item["group_path"]:
+            group["first_child"] = group["group_id"] not in seen
+            seen.add(group["group_id"])
+        explicit = item.get("child_explicit_star", bool(item.get("star")))
+        item["child_explicit_star"] = bool(explicit)
+        item["star_inherited"] = bool(item.get("star") and not explicit)
+    return items
 
 
 def extract_lines(pdf_path: Path) -> list[tuple[int, str]]:
@@ -168,15 +218,58 @@ def _is_unnumbered_new_item(prev: str, curr: str, curr_star: bool) -> bool:
 
 
 def parse_section_lines(lines: list[tuple[int, str]]) -> list[dict]:
-    nonempty = [(p, ln) for p, ln in lines if ln.strip()]
-    has_numbered = any(
-        (NUM_ITEM_RE.match(ln) or SUB_ONLY_RE.match(ln)) and not _is_skip_label(ln)
-        for _, ln in nonempty
-    )
+    expanded = [(p, piece, index, ln.strip()) for index, (p, ln) in enumerate(lines, 1) if ln.strip()
+                for piece in _split_fused_group_heading(ln.strip())]
+    nonempty = [(page, piece) for page, piece, _, _ in expanded]
+    # A lone "1.5 Hz" is a quantity. Do not assume a numbered list solely
+    # because its decimal matches the child-number pattern. Other numbered
+    # clauses, or consecutive major prefixes, provide the required list context.
+    has_numbered = False
+    quantity_major_prefixes = set()
+    for _, line in nonempty:
+        if _is_skip_label(line):
+            continue
+        sub = SUB_ONLY_RE.match(line)
+        if sub and UNIT_START_RE.match(sub.group(4)):
+            quantity_major_prefixes.add(int(sub.group(2)))
+        elif NUM_ITEM_RE.match(line) or sub:
+            has_numbered = True
+    has_numbered = has_numbered or any(n + 1 in quantity_major_prefixes for n in quantity_major_prefixes if n > 0)
 
     items: list[dict] = []
+    root_groups: list[dict] = []
+    parent_groups: dict[str, dict] = {}
+    line_index, source_line_raw, current_line = 0, "", ""
+
+    def make_group(label: str, number=None, star=False) -> dict:
+        label = label.strip()
+        position = current_line.find(label)
+        prefix = current_line[:position] if position >= 0 else ""
+        number_raw = re.sub(r"^★\s*", "", prefix).strip() if number is not None else ""
+        return {"group_id": f"p{page}-line{line_index}-{_group_kind(label)}-{number or 'heading'}",
+                "group_kind": _group_kind(label), "label_raw": label,
+                "number_raw": number_raw, "number": str(number) if number is not None else None,
+                "star": bool(star), "page": page, "line_span": [line_index, line_index],
+                "line_span_basis": "device_section_input_line_1based",
+                "raw_text": current_line, "source_line_raw": source_line_raw}
+
+    def enter_group(label: str):
+        root_groups[:] = [make_group(label)]
+        parent_groups.clear()
 
     def start_item(star: bool, n, text: str, page: int, kind: str):
+        ancestors = [value for number, value in parent_groups.items()
+                     if str(n).startswith(number + ".")]
+        ancestors.sort(key=lambda group: str(group["number"]).count("."))
+        group_path = deepcopy(root_groups + ancestors)
+        explicit_number = kind in {"numbered", "sub"}
+        number_raw = ""
+        if explicit_number:
+            position = current_line.find(text.strip()) if text.strip() else len(current_line)
+            prefix = current_line[:position] if position >= 0 else ""
+            # Preserve the printed separator, including a whitespace separator;
+            # only remove the leading star (recorded independently) and padding.
+            number_raw = re.sub(r"^★\s*", "", prefix).lstrip()
         items.append(
             {
                 "n": n,
@@ -184,8 +277,14 @@ def parse_section_lines(lines: list[tuple[int, str]]) -> list[dict]:
                 "text": text.strip(),
                 "page": page,
                 "kind": kind,
+                "group_path": group_path,
+                "child_explicit_star": current_line.lstrip().startswith("★"),
+                "child_explicit_number": explicit_number,
+                "child_number_raw": number_raw,
             }
         )
+        if _is_label_only(text) and kind in {"numbered", "sub"}:
+            parent_groups[str(n)] = make_group(text, number=n, star=star)
 
     def append_text(extra: str):
         if not items:
@@ -201,12 +300,20 @@ def parse_section_lines(lines: list[tuple[int, str]]) -> list[dict]:
     last_minor_of = {}
 
     if has_numbered:
-        for page, ln in nonempty:
+        for page, ln, line_index, source_line_raw in expanded:
+            current_line = ln
             if _is_skip_label(ln):
+                enter_group(ln)
                 continue
             # 优先匹配 4.2 / 4.2 正文（避免把 4.2 当成「4」+「.2」失败）
             msub = SUB_ONLY_RE.match(ln)
             m = NUM_ITEM_RE.match(ln)
+            unit_after_dot = bool(msub and UNIT_START_RE.match(msub.group(4)))
+            if unit_after_dot and not msub.group(1) and items and items[-1]["text"].endswith(("：", ":")):
+                # A wrapped decimal value after a label is content, not a child
+                # number (e.g. "误差：" followed by "1.5 %RH").
+                append_text(ln)
+                continue
             # 「0.15％」这类续行：上一行以 ±、.、≤ 结尾
             if items and items[-1]["text"].endswith(("±", ".", "≤", "≥", "~", "～", "-")):
                 if re.match(r"^\d", ln) and not (msub and (msub.group(4) or "").strip()):
@@ -215,6 +322,14 @@ def parse_section_lines(lines: list[tuple[int, str]]) -> list[dict]:
                         if re.match(r"^[\d.]+(?:％|%|μl|ul|ml|mL|mm|nm)", ln) or ln.startswith("0."):
                             append_text(ln)
                             continue
+            if unit_after_dot:
+                major = int(msub.group(2))
+                if major > 0 and (not items or major == last_major + 1):
+                    # Keep the quantitative digit and its original unit spacing.
+                    value = msub.group(3) + ln[msub.end(3):msub.start(4)] + msub.group(4)
+                    start_item(bool(msub.group(1)), major, value, page, "numbered")
+                    last_major = major
+                    continue
             if msub and (msub.group(3) is not None):
                 star, major, minor, rest = msub.group(1), int(msub.group(2)), int(msub.group(3)), msub.group(4)
                 # 0.15％ 是上一行「≤±」的跨页小数续写，不是第 0.15 条
@@ -273,8 +388,10 @@ def parse_section_lines(lines: list[tuple[int, str]]) -> list[dict]:
         return _normalize_item_numbers(items)
 
     # 纯无编号条款
-    for page, ln in nonempty:
+    for page, ln, line_index, source_line_raw in expanded:
+        current_line = ln
         if _is_skip_label(ln):
+            enter_group(ln)
             continue
         is_star = False
         body = ln
@@ -330,7 +447,7 @@ def drop_empty_parents(items: list[dict]) -> list[dict]:
     labels = {str(it["n"]) for it in items if _is_label_only(it["text"])}
     starred_parents = {str(it["n"]) for it in items if _is_label_only(it["text"]) and it.get("star")}
     if not labels:
-        return items
+        return _annotate_group_occurrences(items)
     keep = []
     for it in items:
         n = str(it["n"])
@@ -342,7 +459,7 @@ def drop_empty_parents(items: list[dict]) -> list[dict]:
             it = dict(it)
             it["star"] = True
         keep.append(it)
-    return keep
+    return _annotate_group_occurrences(keep)
 
 
 def parse_att3(pdf_path: Path = ATT3):
@@ -360,7 +477,14 @@ def parse_att3(pdf_path: Path = ATT3):
             if not text:
                 continue
             # 丢掉空壳
-            rec = {"n": it["n"], "index": i, "star": bool(it["star"]), "text": text, "page": it.get("page")}
+            metadata = {"group_path": deepcopy(it.get("group_path", [])),
+                        "child_explicit_star": bool(it.get("child_explicit_star")),
+                        "child_explicit_number": bool(it.get("child_explicit_number")),
+                        "child_number_raw": it.get("child_number_raw", ""),
+                        "star_inherited": bool(it.get("star_inherited"))}
+            for group in metadata["group_path"]:
+                group["group_id"] = f"D{sec['seq']}:{group['group_id']}"
+            rec = {"n": it["n"], "index": i, "star": bool(it["star"]), "text": text, "page": it.get("page"), **deepcopy(metadata)}
             params.append(rec)
             pid = f"P{sec['seq']:02d}-{i}"
             tech_params.append(
@@ -373,6 +497,7 @@ def parse_att3(pdf_path: Path = ATT3):
                     "index": i,
                     "text": text,
                     "page": it.get("page"),
+                    **deepcopy(metadata),
                 }
             )
             if it["star"]:
@@ -385,6 +510,7 @@ def parse_att3(pdf_path: Path = ATT3):
                         "param_n": it["n"],
                         "text": text,
                         "page": it.get("page"),
+                        **deepcopy(metadata),
                     }
                 )
         devices.append(

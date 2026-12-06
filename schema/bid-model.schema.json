@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "BidModel 1.0.0",
+  "description": "统一投标输入：唯一条款正文、原始/有效决策、无自动授权的复核记录和输入指纹。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "model_kind", "project_snapshot", "devices", "clauses", "requirements_meta", "requirement_order", "star_order", "decision", "provenance"],
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "model_kind": {"const": "BidModel"},
+    "project_snapshot": {"type": "object"},
+    "devices": {"type": "array", "items": {"$ref": "#/$defs/device"}},
+    "clauses": {"type": "array", "items": {"$ref": "#/$defs/clause"}},
+    "requirements_meta": {"type": "object"},
+    "requirement_order": {"$ref": "#/$defs/ids"},
+    "star_order": {"$ref": "#/$defs/ids"},
+    "decision": {
+      "type": "object", "additionalProperties": false, "required": ["trace", "summary", "judgement_order", "metadata"],
+      "properties": {"trace": {"type": "array", "items": {"type": "object"}}, "summary": {"type": "object"},
+        "judgement_order": {"$ref": "#/$defs/ids"}, "metadata": {"type": "object"}}
+    },
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["input_fingerprint", "artifact_sha256", "project_sha256", "decision_sha256", "source_manifest", "source_fingerprint", "model_content_sha256"],
+      "properties": {
+        "input_fingerprint": {"$ref": "#/$defs/hash"},
+        "artifact_sha256": {"type": "object", "required": ["requirements.json", "devices.json", "deviation_judgements.json"], "additionalProperties": {"$ref": "#/$defs/hash"}},
+        "project_sha256": {"$ref": "#/$defs/hash"},
+        "decision_sha256": {"$ref": "#/$defs/hash"},
+        "source_fingerprint": {"$ref": "#/$defs/hash"},
+        "model_content_sha256": {"$ref": "#/$defs/hash"},
+        "source_manifest": {"type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["source_file", "source_sha256", "pages"],
+          "properties": {"source_file": {"$ref": "#/$defs/id"}, "source_sha256": {"anyOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]},
+            "pages": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/positive"}}}
+        }}
+      }
+    }
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "id": {"type": "string", "minLength": 1},
+    "positive": {"type": "integer", "minimum": 1},
+    "number": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "integer", "minimum": 1}]},
+    "ids": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+    "source": {
+      "type": "object", "required": ["file", "page", "source_sha256"],
+      "properties": {"file": {"$ref": "#/$defs/id"}, "page": {"$ref": "#/$defs/positive"},
+        "source_sha256": {"$ref": "#/$defs/hash"}, "needs_review": {"type": "boolean"}, "verification_status": {"type": "string"}}
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {"file": {"type": "string"}, "source_file": {"type": ["string", "null"]},
+        "source_sha256": {"anyOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]},
+        "page": {"anyOf": [{"$ref": "#/$defs/positive"}, {"type": "null"}]},
+        "snippet": {"type": ["string", "null"]}, "text": {"type": ["string", "null"]}, "needs_review": {"type": "boolean"}}
+    },
+    "judgement": {
+      "type": "object", "required": ["id", "device_seq", "param_n", "req_text", "star", "verdict"],
+      "properties": {"id": {"$ref": "#/$defs/id"}, "device_seq": {"$ref": "#/$defs/positive"},
+        "index": {"$ref": "#/$defs/positive"}, "param_n": {"$ref": "#/$defs/number"}, "req_text": {"$ref": "#/$defs/id"},
+        "star": {"type": "boolean"}, "verdict": {"$ref": "#/$defs/id"}, "reason": {"type": ["string", "null"]},
+        "offered_text": {"type": ["string", "null"]}, "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+        "offered_components": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+        "reviewed_decision": {"type": "object"}}
+    },
+    "review": {
+      "type": "object", "additionalProperties": false, "required": ["status", "checks", "application"],
+      "properties": {
+        "status": {"enum": ["unreviewed", "not_applied", "applied"]},
+        "checks": {"type": "array", "items": {"type": "object", "required": ["id", "decision_index", "matched", "reason"],
+          "properties": {"id": {"$ref": "#/$defs/id"}, "decision_index": {"type": "integer", "minimum": 0}, "matched": {"type": "boolean"}, "reason": {"type": "string"}}}},
+        "application": {"anyOf": [{"type": "null"}, {"type": "object", "additionalProperties": false,
+          "required": ["candidate_count", "matched_count", "applied", "decision_index"],
+          "properties": {"candidate_count": {"type": "integer", "minimum": 0}, "matched_count": {"type": "integer", "minimum": 0},
+            "applied": {"type": "boolean"}, "decision_index": {"type": ["integer", "null"], "minimum": 0}}}]}
+      }
+    },
+    "device": {
+      "type": "object", "additionalProperties": false,
+      "required": ["seq", "name", "clause_ids", "metadata", "requirement_metadata", "brand_model"],
+      "properties": {"seq": {"$ref": "#/$defs/positive"}, "name": {"$ref": "#/$defs/id"}, "clause_ids": {"$ref": "#/$defs/ids"},
+        "metadata": {"type": "object"}, "requirement_metadata": {"type": "object"}, "brand_model": {"type": ["object", "null"]}}
+    },
+    "clause": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "device_seq", "index", "original_n", "text", "star", "sources", "presentation", "requirement_metadata", "requirement_star_metadata", "raw", "effective", "review"],
+      "properties": {"id": {"$ref": "#/$defs/id"}, "device_seq": {"$ref": "#/$defs/positive"}, "index": {"$ref": "#/$defs/positive"},
+        "original_n": {"$ref": "#/$defs/number"}, "text": {"$ref": "#/$defs/id"}, "star": {"type": "boolean"},
+        "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}}, "presentation": {"type": "object"},
+        "requirement_metadata": {"type": "object"}, "requirement_star_metadata": {"type": ["object", "null"]},
+        "raw": {"$ref": "#/$defs/judgement"}, "effective": {"$ref": "#/$defs/judgement"}, "review": {"$ref": "#/$defs/review"}}
+    }
+  }
+}

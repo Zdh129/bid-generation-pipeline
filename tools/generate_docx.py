@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 
 from docx import Document
@@ -84,6 +85,14 @@ def set_style_font(style, ea, ascii_name, size_pt, bold=False):
     rFonts.set(qn("w:hAnsi"), ascii_name)
     rFonts.set(qn("w:eastAsia"), ea)
     rFonts.set(qn("w:cs"), ascii_name)
+    # Built-in Office Heading styles carry accent theme colors. An explicit
+    # black value alone is insufficient while themeColor/themeTint remain.
+    color = rPr.find(qn("w:color"))
+    if color is None:
+        color = OxmlElement("w:color")
+        rPr.append(color)
+    color.attrib.clear()
+    color.set(qn("w:val"), "000000")
 
 
 def set_paragraph_east_asia(paragraph, ea, ascii_name):
@@ -699,6 +708,33 @@ def image_display_width_pt(block, asset, max_width_pt):
     return max_width_pt
 
 
+def _duplicate_figure_caption_indices(blocks: list[dict]) -> set[int]:
+    """Match a separate caption only to an adjacent image's inline caption.
+
+    Repeated wording on different images is valid. Never deduplicate captions
+    globally, by caption text or by asset hash.
+    """
+    def norm(value):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or ""))
+
+    meaningful = [i for i, b in enumerate(blocks)
+                  if b.get("verification_status") != "rejected"
+                  and b.get("type") not in {"header", "footer", "page_number"}]
+    duplicates = set()
+    for pos, i in enumerate(meaningful):
+        caption = blocks[i]
+        if caption.get("type") != "figure_caption" or not norm(caption.get("text")):
+            continue
+        for neighbor in meaningful[max(0, pos - 1):pos] + meaningful[pos + 1:pos + 2]:
+            image = blocks[neighbor]
+            if (image.get("type") == "image"
+                    and image.get("page") == caption.get("page")
+                    and norm((image.get("image") or {}).get("caption")) == norm(caption.get("text"))):
+                duplicates.add(i)
+                break
+    return duplicates
+
+
 def render_document(data: dict, assets_root: Path, options: dict | None = None,
                     toc_page_map: dict[str, int] | None = None) -> Document:
     options = options or {}
@@ -710,6 +746,7 @@ def render_document(data: dict, assets_root: Path, options: dict | None = None,
     assets = data.get("assets") or []
     asset_map = {a["id"]: a for a in assets}
     blocks = _sort_blocks(data.get("blocks") or [])
+    duplicate_captions = _duplicate_figure_caption_indices(blocks)
     headings = _headings(data.get("blocks") or [])
     has_toc_block = any(b.get("type") == "toc" and b.get("verification_status") != "rejected" for b in blocks)
     want_toc = has_toc_block or (options.get("force_toc") or (len(headings) >= 3 and options.get("auto_toc", True)))
@@ -727,6 +764,7 @@ def render_document(data: dict, assets_root: Path, options: dict | None = None,
         "seals": [],
         "page_breaks": 0,
         "deskew": _deskew_notes(data.get("pages") or []),
+        "duplicate_captions_skipped": [],
     }
     pages_by_no = _page_map(data)
     current_page = None
@@ -746,7 +784,7 @@ def render_document(data: dict, assets_root: Path, options: dict | None = None,
             render_meta["page_breaks"] += 1
         current_page = page_no
 
-    for b in blocks:
+    for block_index, b in enumerate(blocks):
         if b.get("verification_status") == "rejected":
             render_meta["rejected_skipped"].append(b.get("id"))
             continue
@@ -878,6 +916,9 @@ def render_document(data: dict, assets_root: Path, options: dict | None = None,
             continue
 
         if typ == "figure_caption":
+            if block_index in duplicate_captions:
+                render_meta["duplicate_captions_skipped"].append(b.get("id"))
+                continue
             _add_text_paragraph(
                 doc, text, ea=spec.FONT_BODY_EA, size_pt=spec.CAPTION_SIZE_PT,
                 align="center", first_indent=0, line_exact=18, space_before=3, space_after=6,
@@ -1016,7 +1057,7 @@ def convert_to_pdf(docx_path: Path, pdf_path: Path, timeout: int = 180) -> None:
     profile = Path(tempfile.mkdtemp(prefix="lo_prof_"))
     cmd = [
         "soffice", "--headless", "--nologo", "--nofirststartwizard", "--norestore",
-        f"-env:UserInstallation=file://{profile}",
+        f"-env:UserInstallation={profile.resolve().as_uri()}",
         "--convert-to", "pdf:writer_pdf_Export",
         "--outdir", str(outdir),
         str(docx_path),

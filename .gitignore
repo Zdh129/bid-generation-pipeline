@@ -1,5 +1,7 @@
 # 本地环境与生成物
 .venv/
+.deps/
+work_history/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -8,6 +10,7 @@ __pycache__/
 # 本机覆盖配置（可能指向真实资料）
 config/paths.json
 config/project.json
+config/fonts.local.conf
 
 # 运行输出与本机资料（不要把真实招标原文、标书成品推送到公开仓库）
 output/
@@ -26,3 +29,9 @@ examples/output/
 # 保留构造用的示例图片
 !schema/examples/assets/*.png
 !examples/assets/*.png
+
+# V2 demo and release build artifacts
+demo-runs/
+full_pipeline_demo_out/
+dist/
+.ci-results/

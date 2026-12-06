@@ -1,0 +1,3 @@
+# Optional local OCR scripts; CPython 3.12 (<3.13) required by this legacy API.
+-r requirements.txt
+rapidocr-onnxruntime==1.4.4

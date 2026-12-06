@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "生成侧识别结果交接清单",
+  "description": "最小清单或既有intermediate单文档/多文档包装。源路径、物理页码、哈希及重复项另作语义验证。bbox/confidence可选，验证状态不自动提升。",
+  "type": "object",
+  "oneOf": [
+    {"required": ["documents"], "properties": {"documents": {"type": "array", "items": {"$ref": "#/$defs/document"}}}},
+    {"required": ["source_file", "pages"], "not": {"required": ["documents"]}, "$ref": "#/$defs/document"},
+    {"required": ["document", "pages"], "not": {"required": ["documents", "source_file"]}, "$ref": "#/$defs/document"}
+  ],
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "verification_status": {"enum": ["unverified", "auto_passed", "needs_review", "human_verified", "rejected"]},
+    "metadata": {
+      "type": "object", "required": ["source_file"],
+      "properties": {
+        "source_file": {"type": "string", "minLength": 1},
+        "source_sha256": {"$ref": "#/$defs/hash"},
+        "source_hash_sha256": {"$ref": "#/$defs/hash"},
+        "page_count": {"type": "integer", "minimum": 1}
+      }
+    },
+    "document": {
+      "type": "object", "required": ["pages"],
+      "anyOf": [{"required": ["source_file"]}, {"required": ["document"]}],
+      "properties": {
+        "source_file": {"type": "string", "minLength": 1},
+        "source_sha256": {"$ref": "#/$defs/hash"},
+        "source_hash_sha256": {"$ref": "#/$defs/hash"},
+        "document": {"$ref": "#/$defs/metadata"},
+        "pages": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/page"}},
+        "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}},
+        "needs_review": {"type": "boolean"}
+      }
+    },
+    "page": {
+      "type": "object", "anyOf": [{"required": ["page"]}, {"required": ["page_number"]}],
+      "properties": {
+        "page": {"type": "integer", "minimum": 1},
+        "page_number": {"type": "integer", "minimum": 1},
+        "text": {"type": "string"},
+        "blocks": {"type": "array", "items": {"$ref": "#/$defs/block"}},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "verification_status": {"$ref": "#/$defs/verification_status"},
+        "needs_review": {"type": "boolean"}
+      }
+    },
+    "block": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "page": {"type": "integer", "minimum": 1},
+        "text": {"type": "string"},
+        "bbox": {"type": "array", "minItems": 4, "maxItems": 4, "items": {"type": "number"}},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "reading_order": {"type": "integer", "minimum": 0},
+        "verification_status": {"$ref": "#/$defs/verification_status"},
+        "needs_review": {"type": "boolean"}
+      }
+    }
+  }
+}

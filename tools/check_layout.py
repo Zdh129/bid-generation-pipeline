@@ -274,11 +274,8 @@ def heading_pages_in_pdf(pdf, headings: list[dict]) -> dict[str, int]:
         for i, page in enumerate(pdf, 1):
             if i in toc_pages:
                 continue
-            try:
-                if page.search_for(text):
-                    found.append(i)
-            except Exception:
-                continue
+            if page.search_for(text):
+                found.append(i)
         # 正文中取最后一次出现，避免被前部目录/响应表误中
         if found:
             result[text] = found[-1]
@@ -352,6 +349,127 @@ def pdf_images_info(pdf):
                     "width_pt": r.width, "height_pt": r.height,
                 })
     return rows
+
+
+def _docx_inline_image_layout(doc):
+    """Bind body image occurrences to their closing DOCX section and caption."""
+    records, section_images, uncaptioned = [], [], []
+    section_no = 0
+    for element in doc.element.body:
+        if any(node.tag == qn("wp:anchor") or node.tag.endswith("}imagedata") for node in element.iter()):
+            return None, "存在浮动或旧式图片，不能可靠按正文流映射节"
+        for inline in element.iter(qn("wp:inline")):
+            blips = list(inline.iter(qn("a:blip")))
+            if len(blips) != 1 or not blips[0].get(qn("r:embed")):
+                return None, "内联图像关系不能唯一确定"
+            record = {"relationship_id": blips[0].get(qn("r:embed")), "caption": None}
+            records.append(record)
+            section_images.append(record)
+            uncaptioned.append(record)
+        if element.tag == qn("w:p"):
+            text = "".join(node.text or "" for node in element.iter(qn("w:t"))).strip()
+            if re.match(r"^图\s*[0-9一二三四五六七八九十]+", text):
+                if len(uncaptioned) == 1:
+                    uncaptioned[0]["caption"] = text
+                uncaptioned = []
+            section = element.find(qn("w:pPr"))
+            section = section.find(qn("w:sectPr")) if section is not None else None
+        else:
+            section = element if element.tag == qn("w:sectPr") else None
+        if section is None:
+            continue
+        section_no += 1
+        try:
+            size, margin = section.find(qn("w:pgSz")), section.find(qn("w:pgMar"))
+            width, height = [int(size.get(qn("w:" + key))) / 20 for key in ("w", "h")]
+            left, top, right, bottom = [int(margin.get(qn("w:" + key))) / 20 for key in ("left", "top", "right", "bottom")]
+            if width <= left + right or height <= top + bottom or min(left, top, right, bottom) < 0:
+                raise ValueError("无效版心")
+        except (AttributeError, TypeError, ValueError):
+            return None, f"第{section_no}节缺少可验证页面尺寸或边距"
+        for record in section_images:
+            record.update(section=section_no, page_size=(width, height),
+                          content_rect=(left, top, width-right, height-bottom))
+        section_images = []
+    if section_images:
+        return None, "部分正文图片没有所属节"
+    return records, None
+
+
+def _image_section_mapping(ctx):
+    """Map occurrences by inline order, pixel sizes and unique caption identity.
+
+    A single body-image section is unambiguous even for an uncaptioned seal.
+    Across sections, each image needs a unique caption beside it or on the
+    immediately following page before the next image. Unknown correspondence
+    is explicitly NA. No display-width agreement is required: true overflow
+    must remain a failure, not be reclassified as an unmappable image.
+    """
+    if hasattr(ctx, "_image_section_mapping_cache"):
+        return ctx._image_section_mapping_cache
+
+    def finish(rows=None, error=None):
+        ctx._image_section_mapping_cache = (rows, error)
+        return rows, error
+
+    if not ctx.doc:
+        return finish(error="无DOCX，不能确定PDF图片对应节")
+    records, error = _docx_inline_image_layout(ctx.doc)
+    if error:
+        return finish(error=error)
+    infos = pdf_images_info(ctx.pdf)
+    if len(records) != len(infos):
+        return finish(error=f"正文内联图{len(records)}次，PDF图{len(infos)}次，数量不能对应")
+    if not infos:
+        return finish(rows=[])
+    try:
+        from io import BytesIO
+        from PIL import Image
+        source_sizes = []
+        for record in records:
+            with Image.open(BytesIO(ctx.doc.part.related_parts[record["relationship_id"]].blob)) as image:
+                source_sizes.append(image.size)
+    except (KeyError, OSError, ValueError):
+        return finish(error="不能核验DOCX内联图像关系或原始像素尺寸")
+    pdf_sizes = [(info.get("wpx"), info.get("hpx")) for info in infos]
+    if source_sizes != pdf_sizes:
+        return finish(error="PDF图片顺序或原始像素尺寸与DOCX图像身份不一致")
+    if len({record["section"] for record in records}) == 1:
+        paired = list(zip(infos, records))
+        method = "single_exact_docx_section"
+    else:
+        captions = [record["caption"] for record in records]
+        compact = lambda text: re.sub(r"\s+", "", text or "")
+        if any(not caption for caption in captions) or len({compact(c) for c in captions}) != len(captions):
+            return finish(error="多节图片缺少唯一图题身份，不能可靠映射")
+        texts = [compact(page.get_text("text")) for page in ctx.pdf]
+        paired = []
+        for index, (info, record) in enumerate(zip(infos, records)):
+            pages = [i+1 for i, text in enumerate(texts) if compact(record["caption"]) in text]
+            if len(pages) != 1:
+                return finish(error="图题在PDF中缺失或不唯一，不能核验图片身份")
+            page = pages[0]
+            if page not in (info["page"], info["page"]+1):
+                return finish(error="唯一图题与对应内联图片不在同页或相邻续页")
+            hits = ctx.pdf[page-1].search_for(record["caption"])
+            if not hits:
+                return finish(error="无法定位PDF图题的实际矩形")
+            caption_top, caption_bottom = min(r.y0 for r in hits), max(r.y1 for r in hits)
+            if page == info["page"]:
+                if info["rect"].y0 > caption_top or info["rect"].y1 > caption_bottom + 2:
+                    return finish(error="图片与其图题的垂直位置不能可靠对应")
+            elif index+1 < len(infos) and infos[index+1]["page"] == page and caption_bottom > infos[index+1]["rect"].y0+2:
+                return finish(error="跨页图题与下一张图片交错，不能可靠对应")
+            record["caption_pdf_page"] = page
+            paired.append((info, record))
+        method = "inline_order_pixel_size_unique_caption"
+    mapped = []
+    for info, record in paired:
+        page = ctx.pdf[info["page"]-1]
+        if any(abs(a-b) > 1 for a, b in zip(record["page_size"], (page.rect.width, page.rect.height))):
+            return finish(error="PDF页面尺寸与对应DOCX节不一致")
+        mapped.append({"image": info, "layout": record, "mapping_method": method})
+    return finish(rows=mapped)
 
 
 def blank_ink_ratio(page) -> float:
@@ -1009,16 +1127,24 @@ def check_img_002(ctx):
 def check_img_003(ctx):
     if not ctx.pdf:
         return result("Q-IMG-003", True, "无 PDF", not_applicable=True)
-    infos = pdf_images_info(ctx.pdf)
+    mapped, error = _image_section_mapping(ctx)
+    if error:
+        return result("Q-IMG-003", True, "无法可靠检查对应节版心："+error, not_applicable=True, mapping_error=error)
     bad = 0
-    for im in infos:
-        cr = ctx.content_rect_for(ctx.pdf[im["page"] - 1])
+    for item in mapped:
+        im, layout = item["image"], item["layout"]
+        left, top, right, bottom = layout["content_rect"]
         r = im["rect"]
-        if r.x0 < cr.x0 - 1 or r.x1 > cr.x1 + 1 or r.y0 < cr.y0 - 20 or r.y1 > cr.y1 + 20:
-            # y tolerance looser because captions / seals near bottom
-            if r.x0 < cr.x0 - 1 or r.x1 > cr.x1 + 1:
-                bad += 1
-    return result("Q-IMG-003", bad == 0, f"{len(infos)} 张图，水平越界 {bad}")
+        if r.x0 < left - 1 or r.x1 > right + 1:
+            bad += 1
+    caption_mismatches = [{"section": item["layout"]["section"], "caption": item["layout"]["caption"],
+                           "image_pdf_page": item["image"]["page"], "caption_pdf_page": item["layout"]["caption_pdf_page"]}
+                          for item in mapped if item["layout"].get("caption_pdf_page") is not None
+                          and item["layout"]["caption_pdf_page"] != item["image"]["page"]]
+    return result("Q-IMG-003", bad == 0, f"{len(mapped)} 张图，按对应DOCX节检查，水平越界 {bad}",
+                  mapping_method=mapped[0]["mapping_method"] if mapped else None,
+                  caption_identity_checked=bool(mapped) and mapped[0]["mapping_method"] == "inline_order_pixel_size_unique_caption",
+                  caption_page_mismatch=caption_mismatches)
 
 
 def check_img_004(ctx):
@@ -1046,16 +1172,19 @@ def check_img_004(ctx):
 def check_img_005(ctx):
     if not ctx.pdf:
         return result("Q-IMG-005", True, "无 PDF", not_applicable=True)
-    bad = 0
-    n = 0
-    for im in pdf_images_info(ctx.pdf):
-        cr = ctx.content_rect_for(ctx.pdf[im["page"] - 1])
-        n += 1
-        if im["width_pt"] > (cr.x1 - cr.x0) + 1:
+    mapped, error = _image_section_mapping(ctx)
+    if error:
+        return result("Q-IMG-005", True, "无法可靠检查对应节宽度："+error, not_applicable=True, mapping_error=error)
+    bad, n = 0, len(mapped)
+    for item in mapped:
+        im, layout = item["image"], item["layout"]
+        left, _, right, _ = layout["content_rect"]
+        if im["width_pt"] > right-left + 1:
             bad += 1
     if n == 0:
         return result("Q-IMG-005", True, "无图", not_applicable=True)
-    return result("Q-IMG-005", bad == 0, f"{n} 张图超出版心宽度 {bad}")
+    return result("Q-IMG-005", bad == 0, f"{n} 张图按对应DOCX节检查，超出版心宽度 {bad}",
+                  mapping_method=mapped[0]["mapping_method"] if mapped else None)
 
 
 def check_img_006(ctx):
@@ -1112,7 +1241,38 @@ def check_pgn_003(ctx):
     if fa is None:
         return result("Q-PGN-003", False, "无页码")
     n0 = labs[fa]["n"]
+    if ctx.doc and _continuous_hidden_cover_design(ctx.doc):
+        errors = [label["page"] for i, label in enumerate(labs)
+                  if (i == 0 and label["kind"] is not None)
+                  or (i > 0 and (label["kind"] != "arabic" or label["n"] != i+1))]
+        ok = fa == 1 and n0 == 2 and not errors
+        return result("Q-PGN-003", ok,
+                      f"DOCX首节decimal从1起且封面隐藏；首个可见页码{n0}，连续页码异常{len(errors)}处",
+                      pagination_design="continuous_hidden_cover", page_errors=errors[:20])
+    if ctx.doc and ctx.doc.sections:
+        first = ctx.doc.sections[0]
+        number = first._sectPr.find(qn("w:pgNumType"))
+        if first.different_first_page_header_footer and number is not None and number.get(qn("w:fmt")) == "decimal":
+            return result("Q-PGN-003", False, "DOCX封面隐藏decimal设计不满足从1起且后节无重启，不能套用正文从1起规则")
     return result("Q-PGN-003", n0 == 1, f"首个阿拉伯页码位于物理第 {fa+1} 页，值为 {n0}（前置 {fa} 页）")
+
+
+def _continuous_hidden_cover_design(doc):
+    sections = list(doc.sections)
+    if not sections or not sections[0].different_first_page_header_footer:
+        return False
+    for index, section in enumerate(sections):
+        number = section._sectPr.find(qn("w:pgNumType"))
+        if number is None or number.get(qn("w:fmt")) != "decimal":
+            return False
+        if number.get(qn("w:start")) != ("1" if index == 0 else None):
+            return False
+    footer = sections[0].first_page_footer._element
+    if any((text.text or "").strip() for text in footer.iter(qn("w:t"))):
+        return False
+    instructions = " ".join(node.text or "" for node in footer.iter(qn("w:instrText")))
+    instructions += " ".join(node.get(qn("w:instr"), "") for node in footer.iter(qn("w:fldSimple")))
+    return not re.search(r"\bPAGE\b", instructions, re.I)
 
 
 def check_pgn_004(ctx):
@@ -1535,13 +1695,59 @@ HANDLERS = {
 }
 
 
+def summarize_results(results, run_errors=None) -> dict:
+    """Count each check exactly once; engine errors are not layout failures."""
+    counts = Counter(r["status"] for r in results)
+    failures = [r for r in results if r["status"] == "failed"]
+    run_errors = run_errors or []
+    return {
+        "total": len(results),
+        "passed": counts["passed"],
+        "failed": counts["failed"],
+        "not_applicable": counts["not_applicable"],
+        "skipped": counts["skipped"],
+        "errors": counts["error"],
+        "run_errors": len(run_errors),
+        "evaluated": counts["passed"] + counts["failed"],
+        "complete": not run_errors and not counts["error"] and not counts["skipped"],
+        "failed_blocker": sum(r.get("severity") == "阻断" for r in failures),
+        "failed_major": sum(r.get("severity") == "重要" for r in failures),
+        "failed_minor": sum(r.get("severity") == "提示" for r in failures),
+        "failed_ids": [r["id"] for r in failures],
+        "error_ids": [r["id"] for r in results if r["status"] == "error"],
+    }
+
+
+def _assign_status(rec):
+    if rec.get("error"):
+        status = "error"
+    elif rec.get("skipped"):
+        status = "skipped"
+    elif rec.get("not_applicable"):
+        status = "not_applicable"
+    else:
+        status = "passed" if rec.get("passed") else "failed"
+    rec["status"] = status
+    rec["passed"] = (status == "passed") if status in {"passed", "failed"} else None
+    return rec
+
+
 def run_checks(json_path=None, docx_path=None, pdf_path=None) -> dict:
     catalog = load_checks()
-    ctx = Context(
-        Path(json_path) if json_path else None,
-        Path(docx_path) if docx_path else None,
-        Path(pdf_path) if pdf_path else None,
-    )
+    try:
+        if not any((json_path, docx_path, pdf_path)):
+            raise ValueError("至少提供一种检查输入")
+        for path in (json_path, docx_path, pdf_path):
+            if path and not Path(path).is_file():
+                raise FileNotFoundError("指定的检查输入不存在")
+        ctx = Context(
+            Path(json_path) if json_path else None,
+            Path(docx_path) if docx_path else None,
+            Path(pdf_path) if pdf_path else None,
+        )
+    except Exception as exc:
+        errors = [{"stage": "input_initialization", "error_type": type(exc).__name__}]
+        return {"summary": summarize_results([], errors), "results": [], "run_errors": errors}
     results = []
     try:
         for ch in catalog["checks"]:
@@ -1555,24 +1761,24 @@ def run_checks(json_path=None, docx_path=None, pdf_path=None) -> dict:
                 try:
                     rec = fn(ctx)
                 except Exception as exc:
-                    rec = result(cid, False, f"检查异常：{type(exc).__name__}")
+                    rec = result(cid, False, f"检查异常：{type(exc).__name__}",
+                                 error=True, error_type=type(exc).__name__)
             rec["severity"] = sev
             rec["name"] = ch["name"]
-            results.append(rec)
+            results.append(_assign_status(rec))
     finally:
         ctx.close()
-    summary = {
-        "total": len(results),
-        "passed": sum(1 for r in results if r.get("passed") and not r.get("skipped")),
-        "failed": sum(1 for r in results if not r.get("passed") and not r.get("skipped") and not r.get("not_applicable")),
-        "not_applicable": sum(1 for r in results if r.get("not_applicable")),
-        "skipped": sum(1 for r in results if r.get("skipped")),
-        "failed_blocker": sum(1 for r in results if not r.get("passed") and r.get("severity") == "阻断" and not r.get("not_applicable") and not r.get("skipped")),
-        "failed_major": sum(1 for r in results if not r.get("passed") and r.get("severity") == "重要" and not r.get("not_applicable") and not r.get("skipped")),
-        "failed_minor": sum(1 for r in results if not r.get("passed") and r.get("severity") == "提示" and not r.get("not_applicable") and not r.get("skipped")),
-        "failed_ids": [r["id"] for r in results if not r.get("passed") and not r.get("skipped") and not r.get("not_applicable")],
-    }
-    return {"summary": summary, "results": results}
+    image_result = next((r for r in results if r["id"] == "Q-IMG-003"), {})
+    caption_checked = image_result.get("caption_identity_checked") is True
+    caption_mismatches = image_result.get("caption_page_mismatch", [])
+    diagnostics = {"caption_page_mismatch": {
+        "evaluated": caption_checked,
+        "count": len(caption_mismatches) if caption_checked else None,
+        "images": caption_mismatches,
+        "message": ("图片身份可对应，但图题跨页仍是布局待修复问题" if caption_mismatches else
+                    "已逐图核对，图题与图片同页" if caption_checked else "未具备逐图图题定位条件"),
+    }}
+    return {"summary": summarize_results(results), "results": results, "run_errors": [], "diagnostics": diagnostics}
 
 
 def main(argv=None) -> int:
@@ -1587,8 +1793,10 @@ def main(argv=None) -> int:
     if args.output:
         Path(args.output).write_text(text + "\n", encoding="utf-8")
     s = report["summary"]
-    print(f"通过 {s['passed']}  失败 {s['failed']}  不适用 {s['not_applicable']}  未实现 {s['skipped']}")
+    print(f"通过 {s['passed']}  失败 {s['failed']}  不适用 {s['not_applicable']}  未实现 {s['skipped']}  检查异常 {s['errors']}  初始化异常 {s['run_errors']}")
     print(f"失败项：{s['failed_ids']}")
+    if s["errors"] or s["run_errors"] or s["skipped"]:
+        return 2
     return 0 if s["failed_blocker"] == 0 else 1
 
 

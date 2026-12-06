@@ -1,0 +1,412 @@
+{
+  "old_commit": "d05a63da0f33f0b774b43fbbad1584586fa48bcd",
+  "new_version": "2.0.0",
+  "tool_files": 100,
+  "tool_change_counts": {
+    "added": 54,
+    "unchanged": 20,
+    "changed": 26
+  },
+  "changes": [
+    {
+      "path": "tools/affirmative_closing.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/analyze_samples.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/analyze_v8.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/bid_model.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/bid_pipeline.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/bid_r10_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r2_helpers.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r3_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r4_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r5_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r6_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r7_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r8_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r9_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bid_r9b_fixes.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/bound_complete_frame_display.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/bound_supported_display.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/brand_model_r8.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/brand_model_r9.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/build_bid.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/build_bid_r10.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/build_bid_r9b.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/ceiling_prepare.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/check_layout.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/compare_to_v8.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/complete_frame_boundary_proposal.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/complete_statement_scalar.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/consume_ocr_samples.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/consume_ocr_samples_r2.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/decision_engine.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/display_responses.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/disq_r10.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/disq_r7.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/disq_r8.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/disq_r9.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/disq_r9b.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/doctor.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/entity_sections.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/entity_source_bridge.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/evidence_chain.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/explicit_document_scope.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/extract_att_corpus.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/extract_v8_deviations.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/form_content.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/generate_docx.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/inventory_fact_matching.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/inventory_request_types.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/inventory_source_facts.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/judge_deviations.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/layout_spec.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/llm_cost_r8.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/lo_export_pdf.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/machine_positive_gate.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/mass_measurement_ranges.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/measurement_symbol_frame.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/named_properties.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/native_table_fields.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/negative_object_scope.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/nominal_capacity.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/ocr400_r9.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/ocr_att_scans.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/ocr_fields_r9.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/package_release.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/page_asset_bridge.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/parse_att3_params.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/pdf_safe.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/performance_descriptions.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/polish_r7.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/prepare_generation_inputs.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/project_sections.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/quote_group_styles.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/r4_dump_docx_images.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/recognition_bridge.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/reference_image_equivalence.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/repo_paths.py",
+      "status": "changed"
+    },
+    {
+      "path": "tools/reviewed_source_facts.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/run_generation.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/score_against_v8.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/sensitivity_scalar.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/skew_r4.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/skew_r5.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/source_claims.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_fact_matching.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_fact_request_types.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_features.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_field_projection.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_illustrations.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_multi_declarations.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_native_package_property.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_statements.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/source_table_configuration.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/sources_r9.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/structural_materials.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/supported_normalization.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/supported_property_projection.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/technical_response.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/typed_split_parts.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/v8_benchmark.py",
+      "status": "added"
+    },
+    {
+      "path": "tools/validate_schema.py",
+      "status": "unchanged"
+    },
+    {
+      "path": "tools/verify_toc.py",
+      "status": "changed"
+    }
+  ]
+}

@@ -1,18 +1,4 @@
-"""r7：判定规则 A/B/C 叠加层（overlay）+ 明确矛盾守卫 + 人工指定的「待确认」行。
-
-不改 work/deviation_judgements.json：读入原判定后在内存里逐行套规则，产出新结论，
-每行都记录 before/after/rule/依据，写到 verdict_overlay_r7.json，前后可追溯。
-规则口径（r5 报告第 6 节，donghao 已批 A+B+C 全上）：
-  A：原结论「无证据待确认」且理由为「附件有相关表述，但无法可靠判断」→ 响应〔规则A·需人工复核〕
-  B：原结论「无证据待确认」且理由为「本机附件中未检索到可引用证据」，且该设备有厂家签章的参数确认函
-     → 响应〔规则B·依据厂家参数确认函整体声明，需人工复核〕；没有参数确认函的设备不套 B
-  C：原结论「正偏离」且来自数值比较（更优/覆盖并宽于/公差更严）→ 响应〔规则C·优于要求〕；
-     附件偏离表自己写「正偏离」的行保留厂家原口径，不套 C
-  守卫（明确矛盾优先于 A/B）：招标条款的互斥特征词（手动/自动、活塞/涡旋……）在该设备附件中以对立词
-     修饰同一部件出现时，不套 A/B，改标「待确认」并写明矛盾。
-  人工指定（donghao 批）：排污阀行 → 待确认，理由「V8 写全自动，厂家函写手动」。
-判定时不读 V8；V8 只在事后统计一致率时使用。
-"""
+"""项目基础判定保留层，不应用历史固定条款或宽松整体声明规则。"""
 from __future__ import annotations
 
 import copy
@@ -24,10 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TBD = "待确认"
-MANUAL_TBD = {
-    "P04-5": "V8 写全自动，厂家函写手动（排污阀），需人工确认",
-    "P06-5": "V8 写全自动，厂家函写手动（排污阀），需人工确认",
-}
+MANUAL_TBD = {}  # 旧项目固定行号的人工改判不适用于新输入
 EXCLUSIVE = [("手动", ["全自动", "自动"]), ("自动", ["手动"]), ("活塞", ["涡旋", "螺杆"]), ("涡旋", ["活塞", "螺杆"]),
              ("风冷", ["水冷"]), ("水冷", ["风冷"]), ("单相", ["三相"]), ("三相", ["单相"]), ("无油", ["有油", "含油"]),
              ("立式", ["卧式"]), ("卧式", ["立式"])]
@@ -74,34 +57,17 @@ def has_confirm_letter(seq: int) -> str | None:
 
 
 def apply_overlay(judgements: list[dict]) -> list[dict]:
+    """保留本次识别判定，不再以整体声明或相关文字自动升级为满足。"""
     OVERLAY_LOG.clear()
     out = []
-    for j0 in judgements:
-        j = copy.deepcopy(j0)
-        before = j0.get("verdict") or "无证据待确认"
-        reason = j0.get("reason") or ""
-        rule, note = None, None
-        seq = int(j0["device_seq"])
-        if j0["id"] in MANUAL_TBD:
-            rule, j["verdict"], note = "人工指定", TBD, MANUAL_TBD[j0["id"]]
-        elif before == "无证据待确认" and (reason.startswith("附件有相关表述") or reason.startswith("本机附件中未检索到")):
-            isA = reason.startswith("附件有相关表述")
-            c = contradiction(seq, j0["req_text"])
-            if c:
-                rule, j["verdict"], note = ("A" if isA else "B") + "→守卫", TBD, f"明确矛盾：{c}，需人工确认"
-            elif isA:
-                rule, j["verdict"], note = "A", "响应", "〔规则A·附件有相关表述，需人工复核〕"
-            else:
-                cf = has_confirm_letter(seq)
-                if cf:
-                    rule, j["verdict"], note = "B", "响应", f"〔规则B·依据厂家参数确认函整体声明，需人工复核〕《{cf[:30]}》"
-        elif before == "正偏离" and reason.startswith("数值比较") and re.search(r"更优|覆盖并宽于|公差更严", reason):
-            rule, j["verdict"], note = "C", "响应", "〔规则C·优于要求〕"
-        if rule:
-            j["r7_rule"], j["r7_note"] = rule, note
-        OVERLAY_LOG.append({"id": j0["id"], "device_seq": seq, "star": bool(j0.get("star")), "req_text": j0["req_text"][:80],
-                            "before": before, "after": j.get("verdict") or "无证据待确认", "rule": rule, "note": note,
-                            "orig_reason": reason[:120], "v8": j0.get("v8_deviation")})
+    for original in judgements:
+        j = copy.deepcopy(original)
+        before = j.get("verdict") or "待确认"
+        j["verdict"] = before
+        OVERLAY_LOG.append({"id": j["id"], "device_seq": int(j["device_seq"]),
+                            "star": bool(j.get("star")), "req_text": j.get("req_text", ""),
+                            "before": before, "after": before, "rule": None, "note": None,
+                            "orig_reason": j.get("reason", ""), "v8": j.get("v8_deviation")})
         out.append(j)
     return out
 
@@ -148,7 +114,7 @@ def overlay_summary() -> dict:
     agree_b = sum(1 for x in L if x["before"] == x["v8"]); agree_a = sum(1 for x in L if x["after"] == x["v8"])
     return {"n": len(L), "dist_before": dict(b), "dist_after": dict(a), "by_rule": dict(Counter(x["rule"] for x in L if x["rule"])),
             "v8_agree_before": agree_b, "v8_agree_after": agree_a,
-            "rate_before": round(agree_b / len(L), 4), "rate_after": round(agree_a / len(L), 4),
+            "rate_before": (round(agree_b / len(L), 4) if L else None), "rate_after": (round(agree_a / len(L), 4) if L else None),
             "changed": [x for x in L if x["rule"]],
             "still_disagree": [x for x in L if x["after"] != x["v8"]],
             "rule_flips_v8_negative": [x for x in L if x["rule"] in ("B", "B→守卫", "A", "A→守卫") and x["v8"] == "负偏离"]}

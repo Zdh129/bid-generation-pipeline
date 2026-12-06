@@ -42,7 +42,7 @@ from bid_r3_fixes import resolve_bid_date, fit_picture_width_cm, apply_page_numb
 BID_DATE_SRC = resolve_bid_date()
 CACHE = ROOT / "work" / "att_cache_r9b"  # r9：独立缓存，r3–r8 缓存不动
 from bid_r6_fixes import page_kind, compress_for_embed  # noqa: E402
-EMBED_DPI, EMBED_Q = int(os.environ.get("BID_EMBED_DPI", "0")), int(os.environ.get("BID_EMBED_Q", "62"))  # r7：donghao 选原分辨率（0=不降采样），JPEG q62
+EMBED_DPI, EMBED_Q = int(os.environ.get("BID_EMBED_DPI", "0")), int(os.environ.get("BID_EMBED_Q", "62"))  # r7：项目负责人 选原分辨率（0=不降采样），JPEG q62
 import bid_r2_helpers as _r2h, bid_r4_fixes as _r4f  # noqa: E402
 import bid_r7_fixes  # noqa: E402
 import bid_r8_fixes  # noqa: E402

@@ -150,7 +150,7 @@ def main():
                 if st == "已响应" and any("待公司确认属实" in h for h in hits):
                     st, note = "待人工确认", "已按招标原文写入标书，标注「待公司确认属实」，须公司核实后才算有效承诺"
                 elif st == "已响应" and any("【待填】" in h for h in hits):
-                    st, note = "待人工确认", "标书已列出招标要求，但投标响应值为【待填】，待 donghao 提供"
+                    st, note = "待人工确认", "标书已列出招标要求，但投标响应值为【待填】，待 项目负责人 提供"
 
             else:
                 st = "待人工确认"

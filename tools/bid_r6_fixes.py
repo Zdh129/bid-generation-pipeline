@@ -13,6 +13,8 @@ OCR 只用本机 RapidOCR；日志只记关键词命中与字数，不记原文�
 from __future__ import annotations
 
 import json
+import hashlib
+import io
 import re
 from pathlib import Path
 
@@ -91,16 +93,25 @@ IMG_JPEG_Q = None
 
 def compress_for_embed(src: Path, w_cm: float, out_dir: Path, dpi: int, q: int) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / f"{Path(src).stem}_d{dpi if dpi and dpi > 0 else 'orig'}_q{q}.jpg"
-    if dest.is_file():
-        return dest
-    im = Image.open(src).convert("RGB")
+    source_bytes = Path(src).read_bytes()
+    with Image.open(io.BytesIO(source_bytes)) as original:
+        im = original.convert("RGB")
     # r7：dpi<=0 表示「原分辨率」——不主动降采样；只把超过 300 dpi 的图压到略低于 300 dpi，
     # 因为 LibreOffice 导出 PDF 时本来就会把 >300 dpi 的图重采样到 300 dpi（r5/r6 PDF 最大 299.9 dpi），
     # 先在生成器侧做掉，才能让 JPEG 原字节直通匹配上，避免 LO 二次编码。
-    tw = int(round(w_cm / 2.54 * dpi)) if dpi and dpi > 0 else min(im.width, int(w_cm / 2.54 * 300) - 2)
+    requested_width = int(round(w_cm / 2.54 * dpi)) if dpi and dpi > 0 else int(w_cm / 2.54 * 300) - 2
+    tw = min(im.width, requested_width)
+    if tw < 1:
+        raise ValueError("图片显示宽度必须至少容纳一个像素")
+    th = int(round(im.height * tw / im.width))
+    # Display width changes the 300-DPI cap even when dpi=0. A cache entry
+    # must bind the source bytes and actual output size, not only its name.
+    source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+    dest = out_dir / f"{source_sha256}_w{tw}_h{th}_d{dpi if dpi and dpi > 0 else 'orig'}_q{q}.jpg"
+    if dest.is_file():
+        return dest
     if im.width > tw:
-        im = im.resize((tw, int(round(im.height * tw / im.width))), Image.LANCZOS)
+        im = im.resize((tw, th), Image.LANCZOS)
     im.save(dest, "JPEG", quality=q, optimize=True)
     return dest
 

@@ -1,11 +1,4 @@
-"""r8：在 r7 叠加层之上再套 r8 口径（donghao t15u + 上级保守口径），仍不改 deviation_judgements.json。
-- A、B 照旧；P28-3 继续「待确认」（r7 守卫）。
-- 规则 C 不作用于 P18-1、P36-5★：回退为「待确认」，等人工核对（不是正偏离）。
-- 严格不等号核对（修正后的通用规则 S）：原判定把「要求>X / <X、投标等于 X」一律记为「符合（含等于界限）」。
-  r8 逐条核对：招标原文确为严格不等号，且附件同样写严格不等号（如「＞100 单位」）→ 满足，结论不变；
-  附件只写等于临界值（无严格不等号）→ 改为负偏离。每条都记入日志。
-- 结论栏仍用「响应」（不改「无偏离」）。
-"""
+"""项目中间判定层，保留本次来源结论并提供资格承诺配置映射。"""
 from __future__ import annotations
 
 import json
@@ -17,8 +10,7 @@ import bid_r7_fixes as R7
 
 ROOT = Path(__file__).resolve().parents[1]
 TENDER_ATT3 = ROOT / "work" / "tender_text" / "annex3-example-params.txt"
-C_EXCLUDE = {"P18-1": "规则C 不作用于本行（r8 口径），回退待人工核对：附件数值优于要求，V8 判正偏离",
-             "P36-5": "规则C 不作用于本行（r8 口径），回退待人工核对：附件范围宽于要求，V8 判正偏离"}
+C_EXCLUDE = {}  # 禁止跨项目按固定Pxx编号回退或改判
 STRICT_FR = re.compile(r"要求([<>＜＞])(-?[\d.]+)([^，；]*?)，投标(-?[\d.]+)符合（含等于界限）")
 LOG: list[dict] = []
 STRICT_LOG: list[dict] = []
@@ -31,7 +23,7 @@ def _num_forms(x: str):
 
 def strict_check(j: dict) -> list[dict]:
     out = []
-    tender = re.sub(r"\s", "", TENDER_ATT3.read_text(encoding="utf-8"))
+    tender = re.sub(r"\s", "", TENDER_ATT3.read_text(encoding="utf-8")) if TENDER_ATT3.is_file() else ""
     ev = " ".join(e.get("snippet") or "" for e in j.get("evidence") or [])
     for m in STRICT_FR.finditer(j.get("reason") or ""):
         op, req, unit, off = m.groups()
@@ -47,25 +39,11 @@ def strict_check(j: dict) -> list[dict]:
 
 
 def apply_overlay(judgements: list[dict]) -> list[dict]:
+    # 数值比较由本次判定器负责；此层只记录，不根据历史reason格式再次改判。
     js = R7.apply_overlay(judgements)
-    r7log = {x["id"]: x for x in R7.OVERLAY_LOG}
     LOG.clear(); STRICT_LOG.clear()
-    for j in js:
-        x = dict(r7log[j["id"]])
-        x["r7_after"] = x["after"]
-        if j["id"] in C_EXCLUDE and j.get("r7_rule") == "C":
-            j["verdict"], j["r7_rule"], j["r7_note"] = R7.TBD, "C排除→待确认", C_EXCLUDE[j["id"]] + "，需人工确认"
-            x.update(after=R7.TBD, rule="C排除→待确认", note=j["r7_note"])
-        sc = strict_check(j)
-        if sc:
-            STRICT_LOG.extend(sc)
-            bad = [s for s in sc if not s["satisfied"]]
-            if bad:
-                b = bad[0]
-                j["verdict"], j["r7_rule"] = "负偏离", "S严格不等号"
-                j["r7_note"] = f"招标要求{b['op']}{b['req']}{b['unit']}（严格），附件为等于临界值 {b['offer']}"
-                x.update(after="负偏离", rule="S严格不等号", note=j["r7_note"])
-        LOG.append(x)
+    for j, rec in zip(js, R7.OVERLAY_LOG):
+        LOG.append({**rec, "r7_after": rec["after"]})
     return js
 
 
@@ -127,28 +105,22 @@ def summary() -> dict:
 
 # ---- 招标文件 3.3「资格承诺函（仅供参考）」原文（work/r7/tender_main_raw.txt 第 1737–1818 行），照录；
 #      本标书补入的条目标注「（待公司确认属实）」
-QUAL_TENDER_LINES = (1742, 1818)
 ADDED_MARK = "（待公司确认属实）"
+STAR_COMMIT = "商务要求及技术★条款响应以本投标文件逐条响应和对应证明材料为准。"
 
 
 def qualification_letter() -> list[tuple[str, bool]]:
-    """返回 [(段落文本, 是否r8补入)]。原文按条目合并换行；条目 1（履约能力）与 18（廉洁）r7 已有，不加标注。"""
-    raw = (ROOT / "work" / "r7" / "tender_main_raw.txt").read_text(encoding="utf-8").split("\n")
-    seg = raw[QUAL_TENDER_LINES[0] - 1:QUAL_TENDER_LINES[1]]
-    seg = [l.replace("\f", "") for l in seg]
-    seg = [l for l in seg if l.strip() and not re.fullmatch(r"\s*\d{1,3}\s*", l)]  # 去掉页码行
-    text = "".join(seg)
-    text = text.split("如上述承诺不实")[0]
-    items = re.split(r"(?=(?<![\d.（(])(?:1[0-9]|[1-9])\.(?!\d))|(?=（[1-6]）)", text)
-    items = [i.strip() for i in items if i.strip()]
+    from project_sections import project_data
+    configured = project_data().get("qualification_commitments") or []
     out = []
-    for it in items:
-        num = re.match(r"(\d+)\.", it)
-        existing = bool(num and num.group(1) in ("1", "18")) or (it.startswith("（") and False)
-        if it.startswith("我单位郑重作出以下承诺"):
-            out.append((it, False)); continue
-        out.append((it + ("" if existing else ADDED_MARK), not existing))
+    for row in configured:
+        if isinstance(row, str):
+            out.append((row + ADDED_MARK, True))
+        elif isinstance(row, dict) and row.get("text"):
+            confirmed = row.get("confirmed") is True
+            out.append((row["text"] + ("" if confirmed else ADDED_MARK), not confirmed))
+        else:
+            raise ValueError("qualification_commitments 每条须为文本或含text/confirmed的对象")
+    if not out:
+        out.append(("投标人资格承诺按招标文件规定格式逐条签署确认。" + ADDED_MARK, True))
     return out
-
-
-STAR_COMMIT = "我方承诺：完全满足招标文件第三章招标需求第一节商务要求及第二节技术要求的★条款的所有要求。"

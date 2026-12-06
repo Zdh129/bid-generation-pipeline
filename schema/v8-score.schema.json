@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:bid-generation:v8-reproduction-score:1.0",
+  "title": "本项目V8复现验收评分，不是官方评标得分",
+  "type": "object",
+  "required": ["schema_version", "purpose", "reference_is_full_score", "reference", "candidate", "accepted_reference_identity", "score", "max_score", "categories", "coverage", "blocked_99", "blockers_99", "items", "deductions", "limitations"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "purpose": {"const": "project_v8_reproduction_acceptance_not_official_tender_score"},
+    "reference_is_full_score": {"const": true},
+    "reference": {"$ref": "#/$defs/source"},
+    "candidate": {"$ref": "#/$defs/source"},
+    "accepted_reference_identity": {"type": "boolean"},
+    "score": {"type": "number", "minimum": 0, "maximum": 100},
+    "max_score": {"const": 100},
+    "blocked_99": {"type": "boolean"},
+    "blockers_99": {"type": "array", "items": {"type": "object", "required": ["code", "item_id", "message"], "properties": {"code": {"type": "string"}, "item_id": {"type": "string"}, "message": {"type": "string"}}}},
+    "categories": {"type": "array", "minItems": 5, "maxItems": 5, "items": {"type": "object", "required": ["id", "name", "max_points", "earned_points", "reference_items", "matched_items"], "properties": {"id": {"enum": ["requirements", "technical", "business", "evidence", "layout"]}, "max_points": {"type": "number", "minimum": 0, "maximum": 100}, "earned_points": {"type": "number", "minimum": 0, "maximum": 100}, "reference_items": {"type": "integer", "minimum": 1}, "matched_items": {"type": "integer", "minimum": 0}}}},
+    "coverage": {"type": "object", "required": ["reference_items", "matched_items", "pending_items", "unmatched_items", "verified_fraction", "reference_clauses", "strictly_aligned_clauses", "candidate_extra_unaligned_clauses"], "properties": {"reference_items": {"type": "integer", "minimum": 1}, "matched_items": {"type": "integer", "minimum": 0}, "pending_items": {"type": "integer", "minimum": 0}, "unmatched_items": {"type": "integer", "minimum": 0}, "verified_fraction": {"type": "number", "minimum": 0, "maximum": 1}, "reference_clauses": {"type": "integer", "minimum": 1}, "strictly_aligned_clauses": {"type": "integer", "minimum": 0}, "candidate_extra_unaligned_clauses": {"type": "integer", "minimum": 0}}},
+    "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/item"}},
+    "deductions": {"type": "array", "items": {"allOf": [{"$ref": "#/$defs/item"}, {"type": "object", "required": ["lost_points"], "properties": {"lost_points": {"type": "number", "minimum": 0}}}]}},
+    "generation_readiness": {"type": ["object", "null"]},
+    "explicit_reference_exclusions": {"type": "array"},
+    "limitations": {"type": "array", "items": {"type": "string"}, "minItems": 1}
+  },
+  "$defs": {
+    "source": {"type": "object", "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+    "item": {"type": "object", "required": ["id", "group", "category", "reference_location", "status", "mandatory", "reason", "verification_basis", "max_points", "earned_points"], "properties": {"id": {"type": "string", "minLength": 1}, "group": {"type": "string"}, "category": {"enum": ["requirements", "technical", "business", "evidence", "layout"]}, "reference_location": {"type": "string"}, "status": {"enum": ["match", "reviewed_match", "pending", "missing", "unmatched", "mismatch", "error"]}, "mandatory": {"type": "boolean"}, "reason": {"type": "string"}, "verification_basis": {"type": "string"}, "max_points": {"type": "number", "minimum": 0}, "earned_points": {"type": "number", "minimum": 0}}}
+  }
+}

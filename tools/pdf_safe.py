@@ -70,12 +70,64 @@ class SafePage:
             pdf.close()
 
     def search_for(self, needle: str):
+        """Return top-origin rectangles, as callers of the PyMuPDF API expect.
+
+        Pdfium's text search supplies character ranges and real geometry. A
+        whitespace-only fallback handles headings split across PDF text runs;
+        it still returns character rectangles rather than a fabricated hit.
+        """
         if not needle:
             return []
-        t = self._doc._texts[self.number]
-        if needle in t or needle.replace(" ", "") in t.replace(" ", ""):
-            return [True]
-        return []
+        cache = self._doc.__dict__.setdefault("_search_rect_cache", {})
+        cache_key = (self.number, needle)
+        if cache_key in cache:
+            return list(cache[cache_key])
+        # Heading lookups scan every page repeatedly in a long bid. The
+        # already extracted text rejects non-hits without reopening the PDF.
+        compact_needle = "".join(needle.casefold().split())
+        compact_page = "".join(self._doc._texts[self.number].casefold().split())
+        if compact_needle not in compact_page:
+            cache[cache_key] = ()
+            return []
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(str(self._doc.path))
+        try:
+            page = pdf[self.number]
+            height = page.get_height()
+            tp = page.get_textpage()
+            try:
+                ranges = []
+                searcher = tp.search(needle)
+                try:
+                    while (hit := searcher.get_next()) is not None:
+                        ranges.append(hit)
+                finally:
+                    searcher.close()
+                if not ranges:
+                    chars, indexes = [], []
+                    for i in range(tp.count_chars()):
+                        for char in tp.get_text_range(i, 1).casefold():
+                            if not char.isspace():
+                                chars.append(char)
+                                indexes.append(i)
+                    haystack = "".join(chars)
+                    wanted = "".join(needle.casefold().split())
+                    start = 0
+                    while wanted and (pos := haystack.find(wanted, start)) >= 0:
+                        first, last = indexes[pos], indexes[pos + len(wanted) - 1]
+                        ranges.append((first, last - first + 1))
+                        start = pos + len(wanted)
+                rectangles = []
+                for index, count in ranges:
+                    for k in range(tp.count_rects(index, count)):
+                        x0, y0, x1, y1 = tp.get_rect(k)
+                        rectangles.append(Rect(x0, height - y1, x1, height - y0))
+                cache[cache_key] = tuple(rectangles)
+                return rectangles
+            finally:
+                tp.close()
+        finally:
+            pdf.close()
 
     def get_images(self, full=True):
         imgs = [im for im in self._doc._images if im["page"] == self.number + 1]
